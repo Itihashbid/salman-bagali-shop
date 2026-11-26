@@ -1199,8 +1199,8 @@ function findSellableBySku(code){
   if(!c) return undefined;
   for(const p of state.products){
     if(p.productType==='variable' && Array.isArray(p.variations) && p.variations.length){
-      for(const v of p.variations){ if((v.sku||'').toLowerCase()===c) return _sellableFrom(p, v); }
-    } else if((p.sku||'').toLowerCase()===c){
+      for(const v of p.variations){ if((v.sku||'').toLowerCase()===c || (v.barcode||'')===code) return _sellableFrom(p, v); }
+    } else if((p.sku||'').toLowerCase()===c || (p.barcode||'')===code){
       return _sellableFrom(p, null);
     }
   }
@@ -3206,6 +3206,8 @@ function renderBarcodePrintScreen(){
   }
   const lay = document.getElementById('labelLayoutSelect');
   if(lay && prefs.layout) lay.value = prefs.layout;
+  const bm = document.getElementById('labelBarcodeMode');
+  if(bm) bm.value = prefs.barcodeMode || 'auto';
   const cw = document.getElementById('labelCustomWidth'), ch = document.getElementById('labelCustomHeight');
   if(cw && prefs.customW) cw.value = prefs.customW;
   if(ch && prefs.customH) ch.value = prefs.customH;
@@ -3279,6 +3281,7 @@ function saveLabelPrefs(){
     sizeKey: document.getElementById('labelSizeSelect')?.value || LABEL_DEFAULT_SIZE_KEY,
     customW: document.getElementById('labelCustomWidth')?.value || '',
     customH: document.getElementById('labelCustomHeight')?.value || '',
+    barcodeMode: document.getElementById('labelBarcodeMode')?.value || 'auto',
     fields
   };
   if(JSON.stringify(prefs) === JSON.stringify(state.settings.labelPrefs || {})) return;
@@ -3364,7 +3367,7 @@ function toggleAllLabelProducts(select){
   updateLabelSelCount();
 }
 function readLabelOptions(){
-  const opts = {};
+  const opts = {barcodeMode: document.getElementById('labelBarcodeMode')?.value || 'auto'};
   LABEL_INFO_FIELDS.forEach(f=>{
     opts[f.id] = {
       checked: !!document.getElementById(`lf_${f.id}_chk`)?.checked,
@@ -3380,32 +3383,77 @@ function readLabelOptions(){
    0.125 mm), a proper 10-module quiet zone is kept, bars are tall, text is outside the SVG, no border. */
 const LABEL_PX_MM = 0.2646;   // 1 CSS px in mm
 const LABEL_DOT_MM = 0.125;   // 1 dot of a 203 dpi thermal printer
+const BARCODE_MIN_DOTS = 3;   // a bar module should be at least 3 printer dots (0.375 mm) to scan reliably, even on cheap printers
 function _labelDisplayName(p){ return p.variationValue ? `${p.name} (${p.variationValue})` : p.name; }
-function buildLabelInnerHTML(p, opts){
+
+/* ---- Short numeric barcode: a stable 8-digit code per product/variant. It is stored on the product,
+   never changes when the SKU is edited, and the POS/scanner/camera find the product by it. ---- */
+let _barcodeDirty = false;
+function _barcodeTargetFor(item){
+  const p = state.products.find(x=>x.id===item.refId);
+  if(!p) return null;
+  if(item.variationId) return (p.variations||[]).find(v=>v.id===item.variationId) || null;
+  return p;
+}
+function _usedBarcodeStrings(){
+  const set = new Set();
+  state.products.forEach(p=>{
+    [p.sku, p.barcode].forEach(x=>{ if(x) set.add(String(x).toLowerCase()); });
+    (p.variations||[]).forEach(v=>[v.sku, v.barcode].forEach(x=>{ if(x) set.add(String(x).toLowerCase()); }));
+  });
+  return set;
+}
+function ensureShortBarcode(item){
+  const t = _barcodeTargetFor(item);
+  if(!t) return null;
+  if(t.barcode) return t.barcode;
+  const used = _usedBarcodeStrings();
+  let seq = +state.settings.barcodeSeq || 20000000, code;
+  do{ seq++; code = String(seq); }while(used.has(code));
+  state.settings.barcodeSeq = seq;
+  t.barcode = code;
+  _barcodeDirty = true;
+  return code;
+}
+function _modulesFor(value, fmt){
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  JsBarcode(svg, value, {format:fmt, displayValue:false, width:1, height:10, margin:0, flat:true});
+  return parseFloat(svg.getAttribute('width')) || 0;
+}
+// 13-digit valid EAN (e.g. manufacturer barcode) is printed as real EAN-13 (much narrower than Code128)
+function _bestFormat(v){
+  if(/^\d{13}$/.test(v)){ try{ _modulesFor(v,'EAN13'); return 'EAN13'; }catch(e){} }
+  if(/^\d{8}$/.test(v)){ try{ _modulesFor(v,'EAN8'); return 'EAN8'; }catch(e){} }
+  return 'CODE128';
+}
+function _dotsFor(value, fmt, availW, quiet){
+  return Math.floor((availW / (_modulesFor(value, fmt) + 2*quiet)) / LABEL_DOT_MM + 1e-9);
+}
+// কোন কোড ছাপা হবে: SKU যদি লেবেলে ≥৩ ডট মডিউলে আঁটে তবে SKU, নইলে (Auto) ছোট সংখ্যার কোড
+function decideBarcode(item, availW, mode){
+  const sku = String(item.sku||'');
+  let fmtSku = 'CODE128', skuOk = false;
+  try{ fmtSku = _bestFormat(sku); skuOk = sku && _dotsFor(sku, fmtSku, availW, 10) >= BARCODE_MIN_DOTS; }catch(e){ skuOk = false; }
+  if(mode === 'sku' || (mode !== 'short' && skuOk)) return {value:sku, format:fmtSku};
+  const code = ensureShortBarcode(item);
+  return code ? {value:code, format:'CODE128'} : {value:sku, format:fmtSku};
+}
+function buildLabelInnerHTML(p, opts, bc){
   let html = '';
   if(opts.name.checked) html += `<div class="bl-line bl-name2" style="font-size:${opts.name.size}px">${escapeHtml(_labelDisplayName(p))}</div>`;
-  html += `<svg class="bl-svg" data-sku="${escapeHtml(p.sku)}"></svg>`;
+  html += `<svg class="bl-svg" data-code="${escapeHtml(bc.value)}" data-fmt="${bc.format}"></svg>`;
   if(opts.sku.checked) html += `<div class="bl-line bl-sku" style="font-size:${opts.sku.size}px">${escapeHtml(p.sku)}</div>`;
   if(opts.mrp.checked) html += `<div class="bl-line bl-mrp" style="font-size:${opts.mrp.size}px">MRP: ${fmt(p.sell)}</div>`;
   return html;
 }
-function buildBarcodeLabelUnits(p, qty, opts){
-  const inner = buildLabelInnerHTML(p, opts);
-  const units = [];
-  for(let i=0;i<qty;i++) units.push(`<div class="barcodeLabel">${inner}</div>`);
-  return units;
-}
-// bar height (mm) = space left after the text lines
-function _labelBarHeight(labelH, opts, availW, sampleName){
+// bar height (mm) = space left after the text lines (name is kept to one line so the bars can be tall)
+function _labelBarHeight(labelH, opts){
   const lineMm = px => px * LABEL_PX_MM * 1.2;
-  let used = 1.6; // padding
-  if(opts.name.checked){
-    const lines = Math.min(2, Math.max(1, Math.ceil((sampleName||'').length * opts.name.size * LABEL_PX_MM * 0.55 / availW)));
-    used += lineMm(opts.name.size) * lines + 0.4;
-  }
+  let used = 1.2;
+  if(opts.name.checked) used += lineMm(opts.name.size) + 0.4;
   if(opts.sku.checked) used += lineMm(opts.sku.size) + 0.3;
   if(opts.mrp.checked) used += lineMm(opts.mrp.size) + 0.3;
-  return Math.max(7, Math.min(20, labelH - used));
+  return Math.max(8, Math.min(16, labelH - used));
 }
 function renderBarcodeLabelsAndPrint(items, size, opts, layout){
   // এই ফাংশন অবশ্যই বাটন-ক্লিকের ভেতর থেকে সরাসরি ডাকতে হবে (কোনো await/setTimeout-এর পরে নয়)
@@ -3415,46 +3463,57 @@ function renderBarcodeLabelsAndPrint(items, size, opts, layout){
   }
   size = (size && size.width && size.height) ? size : LABEL_SIZES[LABEL_DEFAULT_SIZE_KEY];
   layout = layout === 'a4' ? 'a4' : 'roll';
-  const units = [];
-  items.forEach(it=>{ units.push(...buildBarcodeLabelUnits(it.product, it.qty, opts)); });
+  const mode = opts.barcodeMode || 'auto';
+  const PAD = 0.4;                         // mm padding inside a label
 
   // label drawing area (mm)
-  let labelW, labelH, bodyHTML, layoutCSS;
-  if(layout === 'a4'){
-    const A4_W = 210, A4_H = 297, MARGIN = 8, GAP = 2.5;
+  let labelW, labelH, layoutCSS, isA4 = (layout === 'a4'), cols = 1, rows = 1, GAP = 2.5, MARGIN = 8;
+  if(isA4){
+    const A4_W = 210, A4_H = 297;
     labelW = size.width; labelH = size.height;
-    const cols = Math.max(1, Math.floor((A4_W - 2*MARGIN + GAP) / (size.width + GAP)));
-    const rows = Math.max(1, Math.floor((A4_H - 2*MARGIN + GAP) / (size.height + GAP)));
-    const perPage = cols * rows;
-    const pages = [];
-    for(let i=0;i<units.length;i+=perPage){ pages.push(units.slice(i, i+perPage)); }
-    bodyHTML = pages.map(pageUnits=>`<div class="a4Sheet">${pageUnits.join('')}</div>`).join('');
+    cols = Math.max(1, Math.floor((A4_W - 2*MARGIN + GAP) / (size.width + GAP)));
+    rows = Math.max(1, Math.floor((A4_H - 2*MARGIN + GAP) / (size.height + GAP)));
     layoutCSS = `
   @page{ size:A4; margin:${MARGIN}mm; }
   #print-area .a4Sheet{ display:grid; grid-template-columns:repeat(${cols}, ${size.width}mm); grid-auto-rows:${size.height}mm; gap:${GAP}mm; page-break-after:always; break-after:page; }
   #print-area .a4Sheet:last-child{ page-break-after:auto; break-after:auto; }
   #print-area .barcodeLabel{ width:${size.width}mm; height:${size.height}mm; }`;
   } else {
-    const PAGE_MX = 1.5, PAGE_MY = 1, CUT = 0.6;
+    const PAGE_MX = 1, PAGE_MY = 1, CUT = 0.6;
     labelW = Math.max(5, size.width - 2*PAGE_MX);
     labelH = Math.max(5, size.height - 2*PAGE_MY - CUT);
-    bodyHTML = units.map(u=>`<div class="barcodeLabelPage">${u}</div>`).join('');
     layoutCSS = `
   @page{ size:${size.width}mm ${size.height}mm; margin:${PAGE_MY}mm ${PAGE_MX}mm; }
   #print-area .barcodeLabelPage{ display:block; overflow:hidden; width:${labelW}mm; height:${labelH}mm; margin:0; padding:0; background:#fff; page-break-after:always; break-after:page; break-before:auto; }
   #print-area .barcodeLabelPage:last-child{ page-break-after:auto; break-after:auto; }
   #print-area .barcodeLabel{ width:100%; height:100%; }`;
   }
-  const PAD = 0.6;                         // mm padding inside a label
   const availW = labelW - 2*PAD;           // mm available for bars + quiet zones
-  const sampleName = items.length ? _labelDisplayName(items[0].product) : '';
-  const barH = _labelBarHeight(labelH, opts, availW, sampleName);
+  const barH = _labelBarHeight(labelH, opts);
+
+  // decide the barcode content once per product, then build the labels
+  const units = [];
+  items.forEach(it=>{
+    const bc = decideBarcode(it.product, availW, mode);
+    const inner = buildLabelInnerHTML(it.product, opts, bc);
+    for(let i=0;i<it.qty;i++) units.push(`<div class="barcodeLabel">${inner}</div>`);
+  });
+  if(_barcodeDirty){ _barcodeDirty = false; save(); }   // newly created short codes are stored on the products
+
+  let bodyHTML;
+  if(isA4){
+    const perPage = cols * rows, pages = [];
+    for(let i=0;i<units.length;i+=perPage){ pages.push(units.slice(i, i+perPage)); }
+    bodyHTML = pages.map(pageUnits=>`<div class="a4Sheet">${pageUnits.join('')}</div>`).join('');
+  } else {
+    bodyHTML = units.map(u=>`<div class="barcodeLabelPage">${u}</div>`).join('');
+  }
 
   const css = `
   #print-area *{ box-sizing:border-box; }
   #print-area .barcodeLabel{ padding:${PAD}mm; border:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; background:#fff; color:#000; overflow:hidden; font-family:Inter,"Segoe UI","Noto Sans Bengali",Arial,sans-serif; }
   #print-area .bl-line{ width:100%; line-height:1.15; color:#000; }
-  #print-area .bl-name2{ font-weight:700; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; word-break:break-word; margin-bottom:0.4mm; }
+  #print-area .bl-name2{ font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-bottom:0.4mm; }
   #print-area .bl-sku{ font-weight:600; letter-spacing:.3px; margin-top:0.3mm; white-space:nowrap; overflow:hidden; text-overflow:clip; }
   #print-area .bl-mrp{ font-weight:800; margin-top:0.3mm; white-space:nowrap; }
   #print-area svg.bl-svg{ display:block; flex:none; max-width:none; max-height:none; shape-rendering:crispEdges; }
@@ -3463,14 +3522,19 @@ function renderBarcodeLabelsAndPrint(items, size, opts, layout){
   let tooDense = false;
   printHTMLNow(bodyHTML, css, function(area){
     area.querySelectorAll('svg.bl-svg').forEach(function(svg){
-      const sku = svg.getAttribute('data-sku') || '';
+      const code = svg.getAttribute('data-code') || '';
+      const fmtName = svg.getAttribute('data-fmt') || 'CODE128';
       try{
-        // 1 unit = 1 module, no margin, no text → we control size/quiet zone ourselves
-        JsBarcode(svg, sku, {format:'CODE128', displayValue:false, width:1, height:50, margin:0, background:'#ffffff', lineColor:'#000000'});
+        // 1 unit = 1 module, no margin, no text → we control size / quiet zone ourselves
+        JsBarcode(svg, code, {format:fmtName, displayValue:false, width:1, height:50, margin:0, flat:true, background:'#ffffff', lineColor:'#000000'});
         const modules = parseFloat(svg.getAttribute('width')) || 100;
+        // pick the quiet zone (10 modules is the standard) that gives the biggest bars; never below 6 modules
         let quiet = 10, moduleMm = availW / (modules + 2*quiet);
-        if(moduleMm < 0.25){ quiet = 7; moduleMm = availW / (modules + 2*quiet); }
-        if(moduleMm < 0.25){ quiet = 5; moduleMm = availW / (modules + 2*quiet); }
+        [8, 6].forEach(q=>{
+          if(Math.floor(moduleMm/LABEL_DOT_MM) < BARCODE_MIN_DOTS && Math.floor((availW/(modules+2*q))/LABEL_DOT_MM) > Math.floor(moduleMm/LABEL_DOT_MM)){
+            quiet = q; moduleMm = availW / (modules + 2*q);
+          }
+        });
         if(moduleMm >= 0.25){
           moduleMm = Math.min(0.5, Math.floor(moduleMm / LABEL_DOT_MM) * LABEL_DOT_MM); // whole printer dots
         } else {
@@ -3483,15 +3547,15 @@ function renderBarcodeLabelsAndPrint(items, size, opts, layout){
         svg.style.width = (totalMod * moduleMm).toFixed(3) + 'mm';
         svg.style.height = barH.toFixed(2) + 'mm';
       }catch(e){
-        // এই SKU CODE128-এ বানানো যায়নি (যেমন বাংলা অক্ষর) — SKU লেখা বসানো
+        // এই কোড বারকোডে বানানো যায়নি (যেমন বাংলা অক্ষর) — লেখা বসানো
         const d = document.createElement('div');
-        d.textContent = sku;
+        d.textContent = code;
         svg.replaceWith(d);
       }
     });
   });
   if(tooDense){
-    setTimeout(()=>showToast('⚠️ Some SKUs are long for this label size — barcode may scan poorly. Use a shorter SKU or a bigger label.', 'error'), 600);
+    setTimeout(()=>showToast('⚠️ Label is too small for this barcode. Use a bigger label or set "Barcode Content" to "Always a short numeric code".', 'error'), 600);
   }
 }
 function previewAndPrintLabels(){
@@ -3531,16 +3595,37 @@ function printAllBarcodeLabels(){
 let cameraScanActive = false;
 let lastCameraScanCode = '';
 let lastCameraScanTime = 0;
-function openCameraScanner(){
+let _camStream = null, _camTimer = null, _camVideo = null, _camBusy = false;
+async function openCameraScanner(){
+  const modal = document.getElementById('scannerModal');
+  const vp = document.getElementById('scannerViewport');
+  if(!modal || !vp) return;
+  modal.classList.add('show');
+  cameraScanActive = true;
+  // 1) The browser's built-in barcode detector (Chrome/Edge/Android) — far more accurate than the JS library
+  try{
+    if('BarcodeDetector' in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia){
+      const sup = await BarcodeDetector.getSupportedFormats();
+      const wanted = ['code_128','ean_13','ean_8','upc_a','upc_e','code_39'].filter(f=>sup.includes(f));
+      if(wanted.includes('code_128')){ await startNativeScanner(vp, wanted); return; }
+    }
+  }catch(e){
+    console.warn('Native barcode detector unavailable, using fallback scanner', e);
+    stopNativeScanner();
+  }
+  // 2) Fallback: Quagga, tuned for dense barcodes (full-resolution camera, no downscaling)
   if(typeof Quagga === 'undefined'){
     showAlertDialog('Scanner is loading, please try again in a moment.', {icon:'⏳'});
+    closeCameraScanner();
     return;
   }
-  document.getElementById('scannerModal').classList.add('show');
-  cameraScanActive = true;
   Quagga.init({
-    inputStream:{ type:'LiveStream', target: document.getElementById('scannerViewport'), constraints:{ facingMode:'environment' } },
-    decoder:{ readers:['ean_reader','ean_8_reader','upc_reader','upc_e_reader','code_128_reader','code_39_reader'] },
+    inputStream:{ type:'LiveStream', target: vp,
+      constraints:{ facingMode:'environment', width:{min:640, ideal:1920}, height:{min:480, ideal:1080} } },
+    locator:{ patchSize:'medium', halfSample:false },
+    numOfWorkers: Math.min(4, navigator.hardwareConcurrency || 2),
+    frequency: 10,
+    decoder:{ readers:['code_128_reader','ean_reader','ean_8_reader','upc_reader','upc_e_reader','code_39_reader'] },
     locate:true
   }, function(err){
     if(err){
@@ -3552,9 +3637,40 @@ function openCameraScanner(){
   });
   Quagga.onDetected(onCameraBarcodeDetected);
 }
+async function startNativeScanner(vp, formats){
+  const stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080} }, audio:false });
+  _camStream = stream;
+  try{ await stream.getVideoTracks()[0].applyConstraints({advanced:[{focusMode:'continuous'}]}); }catch(e){}
+  const v = document.createElement('video');
+  v.setAttribute('playsinline', ''); v.muted = true; v.autoplay = true;
+  v.style.cssText = 'width:100%;height:100%;object-fit:cover;position:absolute;inset:0';
+  v.srcObject = stream;
+  vp.insertBefore(v, vp.firstChild);
+  _camVideo = v;
+  await v.play();
+  const detector = new BarcodeDetector({formats});
+  _camTimer = setInterval(async ()=>{
+    if(_camBusy || !cameraScanActive || v.readyState < 2) return;
+    _camBusy = true;
+    try{
+      const found = await detector.detect(v);
+      if(found && found.length) onCameraBarcodeDetected({codeResult:{code:found[0].rawValue, decodedCodes:[]}});
+    }catch(e){}
+    _camBusy = false;
+  }, 120);
+}
+function stopNativeScanner(){
+  if(_camTimer){ clearInterval(_camTimer); _camTimer = null; }
+  if(_camStream){ _camStream.getTracks().forEach(t=>t.stop()); _camStream = null; }
+  if(_camVideo){ _camVideo.remove(); _camVideo = null; }
+  _camBusy = false;
+}
 function onCameraBarcodeDetected(result){
   if(!cameraScanActive) return;
   const code = result.codeResult.code;
+  // Quagga sometimes mis-reads: ignore low-confidence results
+  const errs = (result.codeResult.decodedCodes||[]).filter(x=>x && x.error !== undefined).map(x=>x.error);
+  if(errs.length && (errs.reduce((a,b)=>a+b,0) / errs.length) > 0.2) return;
   const now = Date.now();
   if(code === lastCameraScanCode && now - lastCameraScanTime < 1500) return;
   lastCameraScanCode = code;
@@ -3563,13 +3679,15 @@ function onCameraBarcodeDetected(result){
   if(p){
     addToCart(p.key);
     closeCameraScanner();
-    showAlertDialog(p.name + ' added to cart.', {icon:'✅', title:'Scan Successful'});
+    showAlertDialog(p.name + (p.variationValue ? ' (' + p.variationValue + ')' : '') + ' added to cart.', {icon:'✅', title:'Scan Successful'});
+  } else {
+    showToast('No product found for: ' + code, 'error');
   }
-  // no product found: keep camera open, let them try another barcode
 }
 function closeCameraScanner(){
   cameraScanActive = false;
   document.getElementById('scannerModal').classList.remove('show');
+  stopNativeScanner();
   try{
     if(typeof Quagga !== 'undefined'){ Quagga.offDetected(onCameraBarcodeDetected); Quagga.stop(); }
   }catch(e){}
@@ -3603,7 +3721,7 @@ document.addEventListener('keydown', function(e){
           if(box) box.value = '';
         }
       } else if(productsActive){
-        const p = state.products.find(x=>x.sku && x.sku.toLowerCase() === code.toLowerCase());
+        const p = state.products.find(x=>(x.sku && x.sku.toLowerCase() === code.toLowerCase()) || (x.barcode && x.barcode === code));
         if(p){
           openEditProduct(p.id);
         } else {
@@ -5089,7 +5207,7 @@ function buildProductExportData(){
     products.push({
       'Product Name': p.name || '',
       'SKU': p.sku || '',
-      'Barcode': p.sku || '',
+      'Barcode': p.barcode || p.sku || '',
       'Purchase Price': isVar ? '' : (+p.purchase||0),
       'Selling Price': isVar ? '' : (+p.sell||0),
       'Stock': totalStock,
