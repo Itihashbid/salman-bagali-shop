@@ -224,7 +224,7 @@ window.Firebase = {
       return { ok: false, conflict: false, sizeWarning: false, error: e.message };
     }
   },
-  watchState(shopId, cb){
+  watchState(shopId, cb, onError){
     if(!shopId) return null;
     return onSnapshot(stateDocFor(shopId), (snap)=>{
       if(!snap.exists()) return;
@@ -235,7 +235,7 @@ window.Firebase = {
       if(baseVersion && v <= baseVersion) return;
       setBase(d.data, v);
       cb(d.data);
-    });
+    }, (err)=>{ console.warn('State listener stopped', err); if(onError) onError(err); });
   },
 
   // ===== [নতুন] Invoice নম্বর atomic ভাবে বাড়ানো =====
@@ -301,8 +301,14 @@ window.Firebase = {
     await setDoc(doc(db, "staffInvites", normEmail(email)), { ownerUid, role, name, phone: phone || '', address: address || '', permissions: permissions || [], createdAt: Date.now() });
   },
   async getInvite(email){
-    const snap = await getDoc(doc(db, "staffInvites", normEmail(email)));
-    return snap.exists() ? snap.data() : null;
+    try{
+      const snap = await getDoc(doc(db, "staffInvites", normEmail(email)));
+      return snap.exists() ? snap.data() : null;
+    }catch(e){
+      // rules hide an invite from someone who already owns a shop (prevents account hijack) — treat as "no invite"
+      if(e && e.code === 'permission-denied') return null;
+      throw e;
+    }
   },
   async deleteInvite(email){
     try{ await deleteDoc(doc(db, "staffInvites", normEmail(email))); }catch(e){}
