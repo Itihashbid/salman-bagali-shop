@@ -19,9 +19,12 @@ function nowTime(){
   return new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
 }
 function fmt(n){
-  n = Math.round(n||0);
+  // whole taka are shown without decimals; if there are paisa they are shown too (৳298.50), so the screen never
+  // hides part of an amount (it used to round 298.50 to ৳299 while 298.50 was stored)
+  n = r2(n || 0);
+  const hasPaisa = Math.abs(n - Math.round(n)) > 0.004;
   const sym = (state && state.settings && state.settings.currencySymbol) || '৳';
-  const val = n.toLocaleString('en-IN');
+  const val = n.toLocaleString('en-IN', {minimumFractionDigits: hasPaisa ? 2 : 0, maximumFractionDigits: 2});
   const placement = (state && state.settings && state.settings.currencyPlacement) || 'before';
   return placement === 'before' ? sym + val : val + sym;
 }
@@ -236,6 +239,7 @@ function save(){
   const skipped = { ok:false, skipped:true };
   if(isRemoteUpdate || !currentShopId) return Promise.resolve(skipped); // avoid re-saving remote data, or saving before login
   if(isImpersonating) return Promise.resolve(skipped); // Super Admin viewing a shop cannot alter that shop's data
+  if(readOnlyMode){ showToast('View-only: your plan has expired. Please renew.', 'error'); return Promise.resolve(skipped); }
   if(!window.Firebase) return Promise.resolve(skipped);
 
   // [ফিক্স #3] সেভের সময় লাইভ state নেওয়া হয়; অন্য ডিভাইসের পরিবর্তন থাকলে সার্ভার-সাইডে merge হয়, overwrite নয়
@@ -372,6 +376,7 @@ function show(id, el){
   if(id==='admin') renderAdminPanel();
   if(id==='expense') renderExpenseLedger();
   if(id==='history') renderSalesHistory(true);
+  { const sc = document.getElementById(id); if(sc) sc.scrollTop = 0; }   // the screen (not the page) scrolls now
   window.scrollTo(0,0);
 }
 function resetPOSExtras(){
@@ -391,6 +396,7 @@ function resetPOSExtras(){
 // ক্যাশিয়ার নিজে কোনো পেমেন্ট ঘরে লিখলে অটো Full Cash বন্ধ হয়
 function payInputChanged(){ _payAuto = false; renderCart(); }
 function applyAutoFullPayment(total){
+  total = r2(total);
   if(!_payAuto || !PAYMENT_METHODS.length) return;
   const primary = PAYMENT_METHODS.find(m=>m.key==='cash') || PAYMENT_METHODS[0];
   PAYMENT_METHODS.forEach(m=>{
@@ -576,13 +582,52 @@ function submitFormModal(){
 }
 
 /* ===================== DASHBOARD ===================== */
+/* ===== One set of accounting rules, used by the dashboard, reports and exports =====
+   Sales            = what the customers were billed (after discounts, VAT included) — returns already deducted from the bill.
+   Revenue (net)    = Sales − VAT   (VAT belongs to the government, it is not your income).
+   Cost of goods    = Σ saved purchase price × quantity of the items sold (the price at the moment of sale).
+   Profit           = Revenue − Cost of goods  (so every discount reduces profit).
+   Expenses         = money you spent on running the shop. Stock purchases (already in the cost of goods) and refunds
+                      to customers (already deducted from sales) are NOT expenses — counting them would count them twice.
+   Net profit       = Profit − Expenses. */
+function isOperatingExpense(c){
+  return !!c && c.type === 'out' && c.category !== 'Purchase' && c.category !== 'Return Refund';
+}
+function saleNetRevenue(sale){ return r2((+sale.total || 0) - (+sale.vat || 0)); }
+function saleCostOf(sale){
+  let estimated = false;
+  const cost = (sale.items || []).reduce((a, i) => {
+    let c;
+    if(i.cost !== undefined && i.cost !== null){ c = +i.cost || 0; }
+    else {     // very old sales saved no cost: estimate from today's purchase price
+      estimated = true;
+      const p = state.products.find(x => x.id === i.id) || state.products.find(x => x.name === i.name);
+      c = p ? (+p.purchase || 0) : i.price * 0.85;
+    }
+    return a + c * i.qty;
+  }, 0);
+  return {cost: r2(cost), estimated};
+}
+function saleProfitOf(sale){
+  const c = saleCostOf(sale);
+  return {profit: r2(saleNetRevenue(sale) - c.cost), cost: c.cost, estimated: c.estimated};
+}
+function expenseInRange(e, from, to){
+  const d = new Date(e.date);
+  if(isNaN(d)) return !from && !to;
+  if(from && d < from) return false;
+  if(to && d > to) return false;
+  return true;
+}
+
 function renderDashboard(){
   const today = todayStr();
-  const todaySales = state.sales.filter(s=>s.date===today).reduce((a,s)=>a+s.total,0);
-  const todayDueAdded = state.ledger.filter(l=>l.date===today).reduce((a,l)=>a+(l.debit||0),0);
+  const todaySales = r2(state.sales.filter(s=>s.date===today).reduce((a,s)=>a+s.total,0));
+  // a credit bill is saved as debit = bill, credit = paid now → the new due is the difference (payments received later are not "new due")
+  const todayDueAdded = r2(state.ledger.filter(l=>l.date===today && (l.debit||0) > 0).reduce((a,l)=>a+Math.max(0, (l.debit||0) - (l.credit||0)),0));
   // [ফিক্স #1] আজকের খরচ — শুধু আজকের তারিখের 'out' এন্ট্রি
-  const todayOutEntries = state.cash.filter(c=>c.type==='out' && c.date===today);
-  const todayExpense = todayOutEntries.reduce((a,c)=>a+c.amount,0);
+  const todayOutEntries = state.cash.filter(c=>isOperatingExpense(c) && c.date===today);
+  const todayExpense = r2(todayOutEntries.reduce((a,c)=>a+c.amount,0));
   const cashIn = state.cash.filter(c=>c.type==='in').reduce((a,c)=>a+c.amount,0);
   const cashOut = state.cash.filter(c=>c.type==='out').reduce((a,c)=>a+c.amount,0);
   const cashBalance = cashIn - cashOut;
@@ -719,14 +764,14 @@ function addToCart(key){
     // মূল প্রোডাক্ট থেকে অটো ডিসকাউন্টের মান নেওয়া হচ্ছে
     const basePrice = p.sell;
     let finalPrice = basePrice;
-    if (p.autoDiscountType === 'percent') {
+    if (featureOn('discount') && p.autoDiscountType === 'percent') {
       finalPrice = basePrice * (1 - (p.autoDiscountValue / 100));
-    } else if (p.autoDiscountType === 'amount') {
+    } else if (featureOn('discount') && p.autoDiscountType === 'amount') {
       finalPrice = Math.max(0, basePrice - p.autoDiscountValue);
     }
 
     // গ্লোবাল অফার (Settings > Offers & Discounts থেকে, সব পণ্যে প্রযোজ্য)
-    const activeOffer = getActiveOfferForDate();
+    const activeOffer = featureOn('discount') ? getActiveOfferForDate() : null;
     if (activeOffer && activeOffer.type) {
       if (activeOffer.type === 'percent') {
         finalPrice = finalPrice * (1 - (activeOffer.value / 100));
@@ -735,7 +780,7 @@ function addToCart(key){
       }
     }
 
-    finalPrice = Math.max(0, Math.round(finalPrice));
+    finalPrice = Math.max(0, r2(finalPrice));
 
     cart.push({
       id: key,
@@ -745,38 +790,43 @@ function addToCart(key){
       emoji: p.emoji,
       disc: 0, // ম্যানুয়াল পার-আইটেম ডিসকাউন্টের জন্য (আলাদা ফিচার)
       basePrice: basePrice, // আসল দাম রাখা হল যাতে রিসিটে প্রমাণ থাকে
-      discApplied: basePrice - finalPrice,
-      cost: +p.purchase || 0 // [নতুন] বিক্রির মুহূর্তের Purchase Price স্ন্যাপশট — পরে Purchase Price বদলালেও পুরনো বিক্রির Profit হিসাব সঠিক থাকবে
+      discApplied: r2(basePrice - finalPrice),
+      cost: r2(+p.purchase || 0) // [নতুন] বিক্রির মুহূর্তের Purchase Price স্ন্যাপশট — পরে Purchase Price বদলালেও পুরনো বিক্রির Profit হিসাব সঠিক থাকবে
     });
   }
   _cartFlashKey = key;
   renderCart();
 }
+// Money is kept in whole paisa: every amount that is stored or added is rounded to 2 decimals, so tiny float errors
+// (0.1 + 0.2 = 0.30000000000000004) can never build up into wrong totals, fake dues or mismatched reports.
+function r2(n){ return Math.round((+n || 0) * 100 + (n < 0 ? -1e-9 : 1e-9)) / 100; }
+// an item discount can never be bigger than the item's own amount (a line must not go negative)
+function lineDisc(x){ return Math.min(Math.max(0, +x.disc || 0), r2(x.price * x.qty)); }
 function computeTotals(){
-  const subtotal = cart.reduce((a,x)=>a+(x.price*x.qty - (x.disc||0)),0);
+  const subtotal = r2(cart.reduce((a,x)=>a + r2(x.price*x.qty - lineDisc(x)), 0));
   const discType = (document.getElementById('discountType')||{}).value || 'amount';
-  let discVal = +((document.getElementById('discountValue')||{}).value) || 0;
+  let discVal = featureOn('discount') ? (+((document.getElementById('discountValue')||{}).value) || 0) : 0;
   if(discVal<0) discVal = 0;
-  let discountAmt = discType==='percent' ? subtotal*discVal/100 : discVal;
+  let discountAmt = r2(discType==='percent' ? subtotal*discVal/100 : discVal);
   discountAmt = Math.max(0, Math.min(discountAmt, subtotal));
-  const afterDiscount = subtotal - discountAmt;
-  let vatPercent = +((document.getElementById('vatPercent')||{}).value) || 0;
+  const afterDiscount = r2(subtotal - discountAmt);
+  let vatPercent = featureOn('vat') ? (+((document.getElementById('vatPercent')||{}).value) || 0) : 0;
   if(vatPercent<0) vatPercent = 0;
-  const vatAmt = afterDiscount * vatPercent / 100;
-  const total = afterDiscount + vatAmt;
+  const vatAmt = r2(afterDiscount * vatPercent / 100);
+  const total = r2(afterDiscount + vatAmt);          // always = subtotal − discount + VAT, to the paisa
   return {subtotal, discountAmt, vatPercent, vatAmt, total};
 }
 function getPaymentSplit(total){
   const amounts = {};
   let paid = 0;
   PAYMENT_METHODS.forEach(m=>{
-    let v = +((document.getElementById(m.inputId)||{}).value) || 0;
+    let v = r2(+((document.getElementById(m.inputId)||{}).value) || 0);
     if(v<0) v = 0;
     amounts[m.key] = v;
-    paid += v;
+    paid = r2(paid + v);
   });
-  const due = Math.max(0, total - paid);
-  const overpaid = Math.max(0, paid - total);
+  const due = r2(Math.max(0, total - paid));
+  const overpaid = r2(Math.max(0, paid - total));
   // cashAmt/bkashAmt kept for backward compatibility with any older code paths
   return {amounts, cashAmt:amounts.cash, bkashAmt:amounts.bkash, paid, due, overpaid};
 }
@@ -791,7 +841,7 @@ function renderCart(){
         <div class="cl-name">${productIconHTML(x,20)} ${escapeHtml(x.name)}</div>
         <div class="cl-sub">${fmt(x.price)} each</div>
         ${x.discApplied > 0 ? `<div class="cl-sub" style="color:var(--gold)">Auto Discount: -${fmt(x.discApplied)}</div>` : ''}${x.disc > 0 ? `<div class="cl-sub" style="color:var(--red)">Discount: -${fmt(x.disc)}</div>` : ''}
-        <div class="item-disc-btn" onclick="addDiscountToCart(${i})">${x.disc > 0 ? 'Edit Disc' : '+ Add Disc'}</div>
+        <div class="item-disc-btn" data-feat="discount" onclick="addDiscountToCart(${i})">${x.disc > 0 ? 'Edit Disc' : '+ Add Disc'}</div>
       </div>
       <div class="qty"><button onclick="changeQty(${i},-1)">−</button><b>${x.qty}</b><button onclick="changeQty(${i},1)">+</button></div>
       <div class="cl-total">${fmt(x.price*x.qty - (x.disc||0))}</div>
@@ -833,7 +883,7 @@ function changeQty(i,d){
   const p = findSellable(cart[i].id);
   if(d>0 && p && cart[i].qty>=p.stock){ showAlertDialog('Cannot add more than available stock.', {icon:'📦'}); return; }
   cart[i].qty += d;
-  if(cart[i].qty<=0) cart.splice(i,1); else _cartFlashKey = cart[i].id;
+  if(cart[i].qty<=0) cart.splice(i,1); else { cart[i].disc = lineDisc(cart[i]); _cartFlashKey = cart[i].id; }
   renderCart();
 }
 function filterProducts(){
@@ -863,14 +913,18 @@ function handleScanEnter(e){
   }
 }
 async function openReceipt(){
+  if(readOnlyMode){ showAlertDialog('Your plan has expired — selling is turned off until you renew.', {icon:'⛔', title:'View-only mode'}); return; }
   if(isImpersonating){
     showAlertDialog('সুপার অ্যাডমিন মোডে আপনি বিক্রি করতে পারবেন না। এটি শুধু দেখার জন্য।', {icon:'🚫', title:'Not Allowed'});
     return;
   }
   if(!cart.length){ showAlertDialog('Add at least one product to the cart first.', {icon:'🛒'}); return; }
   const customer = document.getElementById('posCustomer').value || 'Walk-in Customer';
+  cart.forEach(x=>{ x.price = r2(x.price); x.disc = lineDisc(x); });   // cleaned once, so the saved sale can never hold a negative line
   const t = computeTotals(); // {subtotal, discountAmt, vatPercent, vatAmt, total}
   const p = getPaymentSplit(t.total); // {amounts:{cash,bkash,nagad,bank,card}, paid, due, overpaid}
+  if(p.due > 0.005 && customer === 'Walk-in Customer'){ showAlertDialog('A sale on credit (due) needs a customer. Please choose or add the customer, or take the full payment.', {icon:'👤', title:'Customer needed'}); return; }
+  if(!featureOn('ledger') && p.due > 0.005){ showAlertDialog('Please take the full payment. Credit (due) sales are turned off for this shop.', {icon:'💰'}); return; }
   // [ফিক্স #2.3 — Option A] গ্রাহক বেশি টাকা দিলে Change ফেরত; ক্যাশে শুধু বিলের সমান টাকা জমা হবে।
   // Change আগে Cash থেকে কাটা হয়, তারপর বাকি মেথড থেকে (শেষ থেকে)
   const recorded = {...p.amounts};
@@ -880,7 +934,7 @@ async function openReceipt(){
     order.forEach(k=>{
       if(overLeft <= 0 || !(recorded[k] > 0)) return;
       const cut = Math.min(recorded[k], overLeft);
-      recorded[k] -= cut; overLeft -= cut;
+      recorded[k] = r2(recorded[k] - cut); overLeft = r2(overLeft - cut);
     });
   }
 
@@ -922,8 +976,8 @@ async function openReceipt(){
   if(customer !== 'Walk-in Customer'){
     let cust = state.customers.find(c=>c.name===customer);
     if(!cust){ cust = {id:uid(), name:customer, mobile:'-', address:'', totalPurchase:0, due:0, lastPurchase:'Today'}; state.customers.push(cust); }
-    cust.totalPurchase += t.total;
-    cust.due += p.due;
+    cust.totalPurchase = r2((cust.totalPurchase||0) + t.total);
+    cust.due = r2((cust.due||0) + p.due);
     cust.lastPurchase = 'Today';
   }
   if(p.due>0){
@@ -938,7 +992,7 @@ async function openReceipt(){
   save();
   logRegularAction('Sale Completed', `Invoice: ${invoice}, Total: ${fmt(t.total)}`);
 
-  document.getElementById('receiptItems').innerHTML = cart.map(x=>`<div class="rline"><span>${escapeHtml(x.name)} ×${x.qty}</span><span>${fmt(x.price*x.qty)}</span></div>`).join('');
+  document.getElementById('receiptItems').innerHTML = cart.map(x=>`<div class="rline"><span>${escapeHtml(x.name)} ×${x.qty}</span><span>${fmt(r2(x.price*x.qty))}</span></div>` + ((x.disc||0) > 0 ? `<div class="rline"><span>&nbsp;&nbsp;− item discount</span><span>− ${fmt(r2(x.disc))}</span></div>` : '')).join('');
   const metaEl = document.getElementById('receiptMeta');
   if(metaEl){
     let metaHtml = `Invoice: ${invoice}<br>Date: ${todayStr()} ${nowTime()}<br>Customer: ${escapeHtml(customer)}`;
@@ -993,7 +1047,9 @@ async function openReceipt(){
     }
   }
   applyReceiptStyle();
-  document.getElementById('receiptModal').classList.add('show');
+  // Auto-print (a module: OFF until the Super Admin switches it on for the shop): no receipt page — the print window opens right after the sale; "🧾 Last receipt" reopens it
+  const autoPrint = featureOn('autoPrint') && state.settings.autoPrintReceipt !== false;
+  if(!autoPrint) document.getElementById('receiptModal').classList.add('show');
 
   // ===== Loyalty points: 1 point per ৳100 spent, for registered customers =====
   ensureCustomerPoints();
@@ -1020,13 +1076,16 @@ async function openReceipt(){
   resetPOSExtras();
   // [স্পিড ফিক্স] রিসিট আগে স্ক্রিনে আসবে; ভারী টেবিল/ড্যাশবোর্ড রিফ্রেশ তার পরে, ব্যাকগ্রাউন্ডে
   requestAnimationFrame(()=>setTimeout(()=>{
-    updatePOSGridStock(soldKeys);
-    renderPOSCustomers();
-    renderProductsTable();
-    renderCustomersTable();
-    renderLedgerTable();
-    renderCashTable();
-    renderDashboard();
+    try{
+      updatePOSGridStock(soldKeys);
+      renderPOSCustomers();
+      renderProductsTable();
+      renderCustomersTable();
+      renderLedgerTable();
+      renderCashTable();
+      renderDashboard();
+    }catch(e){ console.warn('Refresh after sale failed', e); }
+    if(autoPrint) printElement('receipt');   // the sale is already saved; the print window opens now
   }, 0));
 }
 // শুধু বিক্রি হওয়া পণ্যগুলোর Stock লেখা আপডেট — পুরো grid নতুন করে বানানো হয় না
@@ -1140,6 +1199,7 @@ async function deleteMetaItem(listName, id){
   renderMetaManageLists();
 }
 function openManageMeta(){
+  if(!featureOn('catalog')) return;
   renderMetaManageLists();
   document.getElementById('metaManageModal').classList.add('show');
 }
@@ -1271,7 +1331,7 @@ function renderProductsTable(){
     const sellCell = isVariable ? (fmt(Math.min(...p.variations.map(v=>+v.sell||0))) + '–' + fmt(Math.max(...p.variations.map(v=>+v.sell||0)))) : fmt(p.sell);
     return `<tr>
       <td>${nameCell}</td><td>${skuCell}</td><td>${purchaseCell}</td><td>${sellCell}</td><td>${totalStock}</td><td>${statusHtml}</td>
-      <td style="white-space:nowrap"><button class="link" onclick="openEditProduct('${p.id}')">Edit</button> <button class="link" onclick="printBarcodeLabel('${p.id}')">🏷️ Label</button> <button class="link danger" onclick="deleteProduct('${p.id}')">Delete</button></td>
+      <td style="white-space:nowrap"><button class="link" onclick="openEditProduct('${p.id}')">Edit</button> <button class="link" data-feat="barcodePrint" onclick="printBarcodeLabel('${p.id}')">🏷️ Label</button> <button class="link danger" onclick="deleteProduct('${p.id}')">Delete</button></td>
     </tr>`;
   }).join('');
 }
@@ -1318,7 +1378,7 @@ function renderProductCards(){
         ${view==='large' && meta ? `<div class="pcard-meta">${escapeHtml(meta)}</div>` : ''}
       </div>
       <div class="pcard-stock ${isLow?'low':'ok'}">${view==='small' ? totalStock : (isLow ? 'Low stock' : 'In stock')}</div>
-      ${view==='large' ? `<div class="pcard-actions" onclick="event.stopPropagation()"><button class="link" onclick="openEditProduct('${escapeJsAttr(p.id)}')">Edit</button><button class="link" onclick="printBarcodeLabel('${escapeJsAttr(p.id)}')">🏷️ Label</button><button class="link danger" onclick="deleteProduct('${escapeJsAttr(p.id)}')">Delete</button></div>` : ''}
+      ${view==='large' ? `<div class="pcard-actions" onclick="event.stopPropagation()"><button class="link" onclick="openEditProduct('${escapeJsAttr(p.id)}')">Edit</button><button class="link" data-feat="barcodePrint" onclick="printBarcodeLabel('${escapeJsAttr(p.id)}')">🏷️ Label</button><button class="link danger" onclick="deleteProduct('${escapeJsAttr(p.id)}')">Delete</button></div>` : ''}
     </div>`;
   }).join('') || '<div class="sub" style="padding:20px">No products yet.</div>';
 }
@@ -1556,6 +1616,7 @@ function closeProductFormModal(savedProductId, productType){
   }
 }
 async function saveProductForm(){
+  if(!_editingProductId && checkLimit('products', state.products.length)) return;
   const name = document.getElementById('pf_name').value.trim();
   if(!name){ showAlertDialog('Please enter the product name.'); return; }
   const type = document.getElementById('pf_type').value;
@@ -1681,6 +1742,8 @@ function openEditCustomer(id){
   });
 }
 async function deleteCustomer(id){
+  const dueCust = state.customers.find(x=>x.id===id);
+  if(dueCust && (+dueCust.due || 0) > 0.005){ showAlertDialog(`${dueCust.name} still owes ${fmt(dueCust.due)}. Collect the due first (Due / Ledger → Receive Payment), then delete the customer — otherwise that money disappears from your accounts.`, {icon:'⚠️', title:'Customer has a due'}); return; }
   const ok = await showConfirmDialog('Delete this customer?', {danger:true, title:'Delete Customer'});
   if(!ok) return;
   state.customers = state.customers.filter(x=>x.id!==id);
@@ -1706,7 +1769,7 @@ function openReceivePayment(){
     {id:'amount', label:'Amount Received', type:'number', value:0},
   ], (v)=>{
     const cust = state.customers.find(c=>c.name===v.customer);
-    const amt = +v.amount || 0;
+    const amt = r2(+v.amount || 0);
     if(amt<=0){ showAlertDialog('Please enter a valid amount.'); return false; }
     if(!cust) return false;
     // [ফিক্স #6] বাকির চেয়ে বেশি টাকা নেওয়া যাবে না — নইলে বাড়তি টাকা হিসাব থেকে হারিয়ে গিয়ে ক্যাশ মিলবে না
@@ -1714,7 +1777,7 @@ function openReceivePayment(){
       showAlertDialog(`এই গ্রাহকের মোট বাকি ${fmt(cust.due)}। এর বেশি (${fmt(amt)}) গ্রহণ করা যাবে না। সঠিক পরিমাণ লিখুন।`, {icon:'⚠️', title:'Amount Too High'});
       return false;
     }
-    cust.due = Math.max(0, cust.due - amt);
+    cust.due = r2(Math.max(0, cust.due - amt));
     state.ledger.push({date: todayStr(), customer: cust.name, invoice:'Payment', debit:0, credit:amt, balance:cust.due});
     state.cash.push({time: nowTime(), date: todayStr(), desc:'Due Collection · '+cust.name, type:'in', amount:amt});
     save(); renderLedgerTable(); renderCustomersTable(); renderCashTable(); renderDashboard();
@@ -1734,7 +1797,7 @@ function renderCashTable(){
   setText('statCashOut', fmt(cashOut));
   setText('statClosingCash', fmt(opening+cashIn-cashOut));
   body.innerHTML = state.cash.slice().reverse().map(c=>`<tr>
-    <td>${escapeHtml(c.time)}</td><td>${escapeHtml(c.desc)}</td><td>${c.type==='in'?'Cash In':'Expense'}</td><td class="${c.type==='out'?'danger':''}">${c.type==='in'?'+':'−'}${fmt(c.amount)}</td>
+    <td>${escapeHtml(c.time)}</td><td>${escapeHtml(c.desc)}</td><td>${c.type==='in'?'Cash In':(c.category==='Purchase'?'Purchase':(c.category==='Return Refund'?'Refund':'Expense'))}</td><td class="${c.type==='out'?'danger':''}">${c.type==='in'?'+':'−'}${fmt(c.amount)}</td>
   </tr>`).join('');
 }
 /* ===================== SUPPLIERS ===================== */
@@ -1855,7 +1918,7 @@ async function savePurchaseForm(){
   if(qty<=0){ showAlertDialog('Please enter a valid quantity.'); return; }
   const supplier = supplierId ? state.suppliers.find(s=>s.id===supplierId) : null;
   const paymentMethod = PAYMENT_METHODS.find(m=>m.key===paymentKey) || PAYMENT_METHODS[0];
-  const total = qty * p.purchase;
+  const total = r2(qty * p.purchase);
   _savingPurchase = true; // সেভ শেষ না হওয়া পর্যন্ত লক — ডাবল-ক্লিকে ডাবল Purchase ঠেকাতে
   try{
     if(invoice){
@@ -2016,8 +2079,8 @@ async function processReturn(invoice, itemIndex){
   // [সংশোধিত] প্রোপোরশনাল হিসাব — লিস্ট প্রাইসের ভিত্তিতে ফ্র্যাকশন বের করা হচ্ছে,
   // তারপর সেই ফ্র্যাকশন ডিসকাউন্ট, VAT, total, due — সবকিছুতে সমানভাবে প্রয়োগ হবে
   // item.disc হলো পুরো লাইনের মোট ডিসকাউন্ট (per-unit নয়) — তাই ফেরত qty অনুযায়ী আনুপাতিক অংশ বাদ যাবে
-  const lineDiscShare = Math.min(item.disc || 0, (item.disc || 0) * qty / item.qty);
-  const listAmount = Math.max(0, qty * item.price - lineDiscShare);       // নেট (per-item disc সহ)
+  const lineDiscShare = r2(Math.min(item.disc || 0, (item.disc || 0) * qty / item.qty));
+  const listAmount = r2(Math.max(0, qty * item.price - lineDiscShare));       // নেট (per-item disc সহ)
   const baseSubtotal = (sale.subtotal && sale.subtotal > 0)
     ? sale.subtotal
     : (sale.total || listAmount);                                         // বিলের সাবটোটাল (fallback)
@@ -2039,13 +2102,13 @@ async function processReturn(invoice, itemIndex){
     subtotalReduction = origSubtotal; discountReduction = origDiscount; vatReduction = origVat;
     totalReduction = origTotal; dueReduction = origDue;
   } else {
-    subtotalReduction = Math.min(origSubtotal, Math.round(origSubtotal * fraction));
-    discountReduction = Math.min(origDiscount, Math.round(origDiscount * fraction));
-    vatReduction      = Math.min(origVat,      Math.round(origVat      * fraction));
-    totalReduction    = Math.min(origTotal, Math.max(0, subtotalReduction - discountReduction + vatReduction)); // গ্রাহক আসলে যা দিয়েছিল
-    dueReduction      = Math.min(totalReduction, Math.round(origDue * fraction));                              // তার মধ্যে বাকির অংশ
+    subtotalReduction = Math.min(origSubtotal, r2(origSubtotal * fraction));
+    discountReduction = Math.min(origDiscount, r2(origDiscount * fraction));
+    vatReduction      = Math.min(origVat,      r2(origVat      * fraction));
+    totalReduction    = Math.min(origTotal, Math.max(0, r2(subtotalReduction - discountReduction + vatReduction))); // গ্রাহক আসলে যা দিয়েছিল
+    dueReduction      = Math.min(totalReduction, r2(origDue * fraction));                                           // তার মধ্যে বাকির অংশ
   }
-  const paidReduction = Math.max(0, Math.round(totalReduction - dueReduction));   // নগদে ফেরতযোগ্য
+  const paidReduction = Math.max(0, r2(totalReduction - dueReduction));   // নগদে ফেরতযোগ্য
 
   // রিটার্ন রেকর্ড — amount এখন "গ্রাহক যা পাবে" (ডিসকাউন্ট ও VAT সমন্বিত)
   state.returns.push({
@@ -2060,9 +2123,9 @@ async function processReturn(invoice, itemIndex){
   if(sale.customer && sale.customer !== 'Walk-in Customer'){
     const cust = state.customers.find(c=>c.name===sale.customer);
     if(cust){
-      cust.totalPurchase = Math.max(0, (cust.totalPurchase||0) - totalReduction);
+      cust.totalPurchase = r2(Math.max(0, (cust.totalPurchase||0) - totalReduction));
       if(dueReduction > 0){
-        cust.due = Math.max(0, (cust.due||0) - dueReduction);
+        cust.due = r2(Math.max(0, (cust.due||0) - dueReduction));
         state.ledger.push({
           date: todayStr(),
           customer: sale.customer,
@@ -2085,9 +2148,9 @@ async function processReturn(invoice, itemIndex){
       let refundLeft = paidReduction;
       payKeys.forEach((m, idxM) => {
         const share = (sale.paid[m] || 0) / paidTotalNow;
-        const wanted = (idxM === payKeys.length - 1) ? refundLeft : Math.round(paidReduction * share);
+        const wanted = (idxM === payKeys.length - 1) ? refundLeft : r2(paidReduction * share);
         const refundAmt = Math.max(0, Math.min(sale.paid[m] || 0, wanted, refundLeft));
-        refundLeft -= refundAmt;
+        refundLeft = r2(refundLeft - refundAmt);
         if(refundAmt > 0){
           const pm = PAYMENT_METHODS.find(x=>x.key===m);
           state.cash.push({
@@ -2098,21 +2161,21 @@ async function processReturn(invoice, itemIndex){
             type: 'out',
             amount: refundAmt
           });
-          sale.paid[m] = Math.max(0, (sale.paid[m] || 0) - refundAmt);
+          sale.paid[m] = r2(Math.max(0, (sale.paid[m] || 0) - refundAmt));
         }
       });
     }
   }
 
   // সেল রেকর্ড আপডেট (সব ক্ষেত্রেই প্রোপোরশনাল)
-  if(item.disc) item.disc = Math.max(0, item.disc - lineDiscShare);
+  if(item.disc) item.disc = r2(Math.max(0, item.disc - lineDiscShare));
   item.qty -= qty;
   if(item.qty<=0) sale.items.splice(itemIndex,1);
-  sale.subtotal = Math.max(0, origSubtotal - subtotalReduction);
-  sale.discount = Math.max(0, origDiscount - discountReduction);
-  sale.vat      = Math.max(0, origVat      - vatReduction);
-  sale.total    = Math.max(0, origTotal    - totalReduction);
-  sale.due      = Math.max(0, origDue      - dueReduction);
+  sale.subtotal = r2(Math.max(0, origSubtotal - subtotalReduction));
+  sale.discount = r2(Math.max(0, origDiscount - discountReduction));
+  sale.vat      = r2(Math.max(0, origVat      - vatReduction));
+  sale.total    = r2(Math.max(0, origTotal    - totalReduction));
+  sale.due      = r2(Math.max(0, origDue      - dueReduction));
 
   save();
   renderReturnsTable(); renderProductsTable(); renderPOSGrid();
@@ -2185,58 +2248,73 @@ function renderReports(){
   const {from, to} = getReportDateRange();
   const filteredSales = state.sales.filter(s=>saleInRange(s, from, to));
 
-  const totalSales = filteredSales.reduce((a,s)=>a+s.total,0);
-  const itemsSold = filteredSales.reduce((a,s)=>a+s.items.reduce((b,i)=>b+i.qty,0),0);
-  const estProfit = filteredSales.reduce((a,s)=>a+s.items.reduce((b,i)=>{
-    // [সংশোধিত] নতুন বিক্রিতে cost স্ন্যাপশট থাকলে সেটাই ব্যবহার করা হবে (সবসময় সঠিক থাকবে),
-    // পুরনো বিক্রি (cost ফিল্ড নেই) হলে আগের মতোই বর্তমান Purchase Price দিয়ে আন্দাজ করা হবে
-    let cost;
-    if(i.cost !== undefined && i.cost !== null){
-      cost = i.cost;
-    } else {
-      const p = state.products.find(x=>x.name===i.name);
-      cost = p ? p.purchase : i.price*0.85;
-    }
-    return b + (i.price-cost)*i.qty;
-  },0),0);
-  const dueOutstanding = state.customers.reduce((a,c)=>a+c.due,0);
+  let totalSales = 0, vatTotal = 0, discountTotal = 0, itemsSold = 0, profit = 0, estimatedItems = 0;
+  filteredSales.forEach(s=>{
+    totalSales += (+s.total || 0);
+    vatTotal += (+s.vat || 0);
+    discountTotal += (+s.discount || 0) + (s.items||[]).reduce((a,i)=>a+(+i.disc||0),0);
+    itemsSold += (s.items||[]).reduce((a,i)=>a+i.qty,0);
+    const pr = saleProfitOf(s);
+    profit += pr.profit;
+    if(pr.estimated) estimatedItems++;
+  });
+  totalSales = r2(totalSales); vatTotal = r2(vatTotal); discountTotal = r2(discountTotal); profit = r2(profit);
+  const expenses = r2(state.cash.filter(c=>isOperatingExpense(c) && expenseInRange(c, from, to)).reduce((a,c)=>a+c.amount,0));
+  const netProfit = r2(profit - expenses);
+  const netRevenue = r2(totalSales - vatTotal);
+  const margin = netRevenue > 0 ? Math.round(profit / netRevenue * 1000) / 10 : 0;
+  const dueOutstanding = r2(state.customers.reduce((a,c)=>a+c.due,0));
+
   setText('statMonthlySales', fmt(totalSales));
-  setText('statEstProfit', fmt(estProfit));
+  setText('statSalesSub', (vatTotal > 0 ? 'incl. VAT ' + fmt(vatTotal) + ' · ' : '') + 'discounts given ' + fmt(discountTotal));
+  setText('statEstProfit', fmt(profit));
+  setText('statProfitSub', 'margin ' + margin + '% of sales without VAT');
+  setText('statExpenses', fmt(expenses));
+  setText('statNetProfit', fmt(netProfit));
+  const np = document.getElementById('statNetProfit'); if(np) np.classList.toggle('danger', netProfit < 0);
   setText('statItemsSold', itemsSold.toLocaleString());
   setText('statDueOutstanding', fmt(dueOutstanding));
+  const note = document.getElementById('reportNote');
+  if(note) note.textContent = estimatedItems
+    ? `⚠️ ${estimatedItems} old invoice(s) have no saved purchase price, so their profit is an estimate (using today's purchase price).`
+    : 'Profit = sales without VAT − purchase cost of the items sold. Net profit = profit − expenses. Stock purchases and customer refunds are not counted as expenses.';
 
   const productAgg = {};
   filteredSales.forEach(s=>{
-    s.items.forEach(i=>{
-      const k = i.id || ('name:' + i.name); // [ফিক্স #9]
+    // the bill's own discount and VAT are shared out over its lines, so the best-seller revenue adds up to the real sales
+    const net = saleNetRevenue(s), sub = (+s.subtotal || 0);
+    const factor = sub > 0 ? net / sub : 1;
+    (s.items||[]).forEach(i=>{
+      const k = i.id || ('name:' + i.name);
       if(!productAgg[k]) productAgg[k] = {name:i.name, qty:0, revenue:0};
       productAgg[k].qty += i.qty;
-      productAgg[k].revenue += i.price*i.qty;
+      productAgg[k].revenue += (i.price*i.qty - (i.disc||0)) * factor;
     });
   });
   const bestSellers = Object.values(productAgg).sort((a,b)=>b.qty-a.qty).slice(0,8);
   const bsBox = document.getElementById('bestSellersRows');
   if(bsBox){
-    bsBox.innerHTML = bestSellers.length ? bestSellers.map((b,i)=>`<div class="row"><div class="rowleft"><div class="ico">${i+1}</div><div><b>${escapeHtml(b.name)}</b><div class="sub">${b.qty} pcs sold</div></div></div><b>${fmt(b.revenue)}</b></div>`).join('') : `<div class="sub" style="padding:15px 0;text-align:center">No sales in this period</div>`;
+    bsBox.innerHTML = bestSellers.length ? bestSellers.map((b,i)=>`<div class="row"><div class="rowleft"><div class="ico">${i+1}</div><div><b>${escapeHtml(b.name)}</b><div class="sub">${b.qty} pcs sold</div></div></div><b>${fmt(r2(b.revenue))}</b></div>`).join('') : `<div class="sub" style="padding:15px 0">No sales in this period</div>`;
   }
 }
 function exportSalesCSV(){
   if(!state.sales.length){ showAlertDialog('No sales data available to export.'); return; }
-  const methodCols = PAYMENT_METHODS.map(m=>m.label).join(',');
-  let csv = `Invoice,Date,Time,Customer,Subtotal,Discount,VAT%,VAT Amount,${methodCols},Payment,Total\n`;
+  const cell = v => { v = String(v === undefined || v === null ? '' : v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const methodCols = PAYMENT_METHODS.map(m=>cell(m.label)).join(',');
+  let csv = `Invoice,Date,Time,Customer,Subtotal,Discount,VAT%,VAT Amount,${methodCols},Payment,Due,Total,Cost,Profit\n`;
   state.sales.forEach(s=>{
     const paid = s.paid || {cash:s.paidCash||0, bkash:s.paidBkash||0};
     const methodVals = PAYMENT_METHODS.map(m=>paid[m.key]||0).join(',');
-    csv += `${s.invoice},${s.date},${s.time},"${s.customer}",${s.subtotal||s.total},${s.discount||0},${s.vatPercent||0},${s.vat||0},${methodVals},${s.payment},${s.total}\n`;
+    const pr = saleProfitOf(s);
+    csv += [cell(s.invoice), cell(s.date), cell(s.time), cell(s.customer), (s.subtotal||s.total), (s.discount||0), (s.vatPercent||0), (s.vat||0)].join(',') + ',' + methodVals + ',' + [cell(s.payment), (s.due||0), s.total, pr.cost, pr.profit].join(',') + '\n';
   });
-  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+  const blob = new Blob(['\ufeff' + csv], {type:'text/csv;charset=utf-8;'});   // BOM: Bangla names open correctly in Excel
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = 'sales_report.csv';
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
-
 /* ===================== SETTINGS ===================== */
 function fillSettingsForm(){
   const s = state.settings;
@@ -2256,12 +2334,27 @@ function fillSettingsForm(){
   }
   const chgToggle = document.getElementById('settingChangeToggle');
   if(chgToggle) chgToggle.classList.toggle('active', s.showChange !== false);
+  const apToggle = document.getElementById('settingAutoPrintToggle');
+  if(apToggle) apToggle.classList.toggle('active', s.autoPrintReceipt !== false);
 }
 function toggleSignatureSetting(){
   const toggle = document.getElementById('settingSignatureToggle');
   toggle.classList.toggle('active');
   state.settings.showSignature = toggle.classList.contains('active');
   save();
+}
+function toggleAutoPrintSetting(){
+  if(!featureOn('autoPrint')) return;
+  const toggle = document.getElementById('settingAutoPrintToggle');
+  toggle.classList.toggle('active');
+  state.settings.autoPrintReceipt = toggle.classList.contains('active');
+  save();
+}
+// reopen the last receipt (to print again or send on WhatsApp) — needed because auto-print does not show the receipt page
+function showLastReceipt(){
+  if(!_lastSaleData){ showToast('No receipt yet in this session.', 'info'); return; }
+  applyReceiptStyle();
+  document.getElementById('receiptModal').classList.add('show');
 }
 function toggleChangeSetting(){
   const toggle = document.getElementById('settingChangeToggle');
@@ -2506,6 +2599,8 @@ async function renderUsersList(){
   }
 }
 function openAddUser(){
+  if(!featureOn('staff')) return;
+  if(checkLimit('staff', _staffListCache.length)) return;
   if(currentRole !== 'Admin'){ showAlertDialog('Only Admin can add new staff.'); return; }
   _editingStaffUid = null;
   document.getElementById('userFormTitle').textContent = 'Add New Staff';
@@ -2603,14 +2698,16 @@ async function renderAdminPanel(opts){
   const searchTerm = (document.getElementById('adminSearch')?.value || '').toLowerCase();
   const planFilter = (document.getElementById('adminPlanFilter')?.value || '');
   const paymentFilter = (document.getElementById('adminPaymentFilter')?.value || '');
+  const specialFilter = (document.getElementById('adminSpecialFilter')?.value || '');
 
   if(!useCache){
-    tbody.innerHTML = '<tr><td colspan="11"><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="13"><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div><div class="skeleton skeleton-row"></div></td></tr>';
   }
 
   try {
     const shopsRaw = useCache ? _adminShopsRaw : await loadAdminShopsWithStaff();
     _adminShopsRaw = shopsRaw;
+    if(!useCache) await loadAdminExtras();      // plans/rules + private notes & payments
 
     let shops = shopsRaw.filter(s => {
       const stateData = s.data || {};
@@ -2621,7 +2718,7 @@ async function renderAdminPanel(opts){
       const planMatch = planFilter ? s.planType === planFilter : true;
       const paymentMatch = paymentFilter ? s.paymentStatus === paymentFilter : true;
 
-      return (shopName.includes(searchTerm) || email.includes(searchTerm)) && planMatch && paymentMatch;
+      return (shopName.includes(searchTerm) || email.includes(searchTerm)) && planMatch && paymentMatch && adminSpecialMatch(s, specialFilter);
     });
 
     _adminShopsCache = shops;
@@ -2653,8 +2750,11 @@ async function renderAdminPanel(opts){
       } catch(e) { totalInvitesEl.textContent = '?'; }
     }
 
+    updateAdminSummaryCards(shopsRaw);
+    if(!useCache) adminAutoBlockSweep(shopsRaw);
+
     if (!shops.length) {
-      tbody.innerHTML = '<tr><td colspan="11" class="sub">No shops found.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="13" class="sub">No shops found.</td></tr>';
       return;
     }
 
@@ -2668,33 +2768,44 @@ async function renderAdminPanel(opts){
       const updated = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : 'Never';
       const isBlocked = s.status === 'blocked';
 
-      const expired = s.expiryDate && s.expiryDate < todayIso;
-      // Plan Badge তৈরি
-      let planBadge = s.planType === 'Premium' ? '<span class="pill" style="background:#fff3cd;color:#856404">Premium</span>' : '<span class="pill">Free</span>';
-      let paymentBadge = s.paymentStatus === 'Due' ? '<span class="pill red">Due</span>' : '<span class="pill">Paid</span>';
+      const daysLeft = s.expiryDate ? daysBetweenISO(todayIso, s.expiryDate) : null;
+      let expiryChip = '';
+      if(daysLeft !== null){
+        if(daysLeft < 0) expiryChip = ' <span class="pill red">Expired</span>';
+        else if(daysLeft <= 7) expiryChip = ` <span class="pill" style="background:#fff3cd;color:#856404">${daysLeft}d left</span>`;
+      }
+      const planBadge = s.planType === 'Premium' ? '<span class="pill" style="background:#fff3cd;color:#856404">Premium</span>' : `<span class="pill">${escapeHtml(s.planType || 'Free')}</span>`;
+      const paymentBadge = s.paymentStatus === 'Due' ? '<span class="pill red">Due</span>' : '<span class="pill">Paid</span>';
+      const pct = Math.round((s.sizeBytes || 0) / ADMIN_DOC_LIMIT * 100);
+      const sizeBadge = `<span class="pill${pct >= 90 ? ' red' : ''}" ${pct >= 70 && pct < 90 ? 'style="background:#fff3cd;color:#856404"' : ''} title="${Math.round((s.sizeBytes||0)/1024)} KB of the ~1000 KB a shop can hold">${pct}%</span>`;
+      const note = (_adminNotes[s.id] || {});
+      const followDue = note.followUp && note.followUp <= todayIso ? ' <span title="Follow-up due: ' + escapeHtml(note.followUp) + '">📌</span>' : '';
 
       return `
         <tr>
-          <td><strong>${escapeHtml(shopName)}</strong></td>
+          <td><input type="checkbox" ${_adminSelected.has(s.id) ? 'checked' : ''} onchange="adminToggleSel('${escapeJsAttr(s.id)}', this.checked)"></td>
+          <td><strong>${escapeHtml(shopName)}</strong>${followDue}</td>
           <td>${escapeHtml(s.ownerEmail || 'N/A')}</td>
           <td><span class="pill${isBlocked ? ' red' : ''}">${isBlocked ? 'Blocked' : 'Active'}</span></td>
-          <td>${planBadge}</td>
-          <td>${escapeHtml(s.expiryDate || 'No Expiry')}${expired ? ' <span class="pill red">Expired</span>' : ''}</td>
+          <td>${planBadge}${featureCountBadge(s)}</td>
+          <td>${escapeHtml(s.expiryDate || 'No Expiry')}${expiryChip}</td>
           <td>${paymentBadge}</td>
           <td>${productCount}</td>
           <td>${salesCount}</td>
           <td>${staffCount}</td>
-          <td>${updated}</td>
+          <td>${sizeBadge}</td>
+          <td title="Last data change: ${escapeHtml(updated)}">${s.lastLoginAt ? agoText(s.lastLoginAt) : 'Never'}</td>
           <td style="white-space:nowrap">
-            <button class="link" onclick="viewShopByAdmin('${s.id}')" title="View shop details">👁</button>
-            <button class="link" onclick="openEditPlan('${s.id}')" title="Edit plan / expiry / payment">✏️</button>
-            <button class="link" onclick="toggleBlockShopByAdmin('${s.id}','${s.status}')" title="${isBlocked ? 'Unblock this shop' : 'Block this shop'}">${isBlocked ? '🔓' : '🔒'}</button>
+            <button class="link" onclick="viewShopByAdmin('${escapeJsAttr(s.id)}')" title="View the shop as its owner sees it">👁</button>
+            <button class="link" onclick="openShopManager('${escapeJsAttr(s.id)}')" title="Manage: plan, payments, modules, notes, block, backup">🛠</button>
+            <button class="link" onclick="toggleBlockShopByAdmin('${escapeJsAttr(s.id)}','${s.status}')" title="${isBlocked ? 'Unblock this shop' : 'Block this shop'}">${isBlocked ? '🔓' : '🔒'}</button>
             <button class="link" onclick="resetPasswordByAdmin('${escapeJsAttr(s.ownerEmail||'')}')" title="Send password reset email">✉️</button>
-            <button class="link danger" onclick="deleteShopByAdmin('${s.id}')" title="Delete this shop permanently">🗑️</button>
+            <button class="link danger" onclick="deleteShopByAdmin('${escapeJsAttr(s.id)}')" title="Delete (kept 30 days in Deleted Shops)">🗑️</button>
           </td>
         </tr>
       `;
     }).join('');
+    adminUpdateBulkBar();
 
     // Step 3: Calls the chart rendering function with the filtered shops
     renderAdminCharts(shops);
@@ -2708,7 +2819,7 @@ async function renderAdminPanel(opts){
 
   } catch(e) {
     console.error(e);
-    tbody.innerHTML = '<tr><td colspan="11" class="danger">Error loading data. Press Refresh to try again.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="13" class="danger">Error loading data. Press Refresh to try again.</td></tr>';
     if(opts && opts.rethrow) throw e;
   }
 }
@@ -2721,7 +2832,10 @@ async function loadAdminShopsWithStaff(){
   let counts = {};
   try{ counts = await window.Firebase.countStaffForShops(shops.map(s=>s.id)); }
   catch(e){ console.warn('Staff count failed', e); }
-  shops.forEach(s=>{ s.staffCount = counts[s.id] || 0; });
+  shops.forEach(s=>{
+    s.staffCount = counts[s.id] || 0;
+    try{ s.sizeBytes = new Blob([JSON.stringify(s.data || {})]).size; }catch(e){ s.sizeBytes = 0; }   // how full the shop's 1 MB document is
+  });
   return shops;
 }
 // [ফিক্স #4.3] Refresh বাটন — cache মুছে নতুন করে লোড
@@ -2799,6 +2913,9 @@ async function toggleBlockShopByAdmin(shopId, currentStatus){
   if(!confirmed) return;
   try{
     await window.Firebase.setShopStatus(shopId, newStatus);
+    await window.Firebase.setShopNotice(shopId, newStatus === 'blocked'
+      ? { blocked:true, message:'Your account has been blocked. Please contact the administrator.', contact:(_adminCfg && _adminCfg.supportContact) || '' }
+      : { blocked:false, message:'' });
 
     await window.Firebase.createAdminNotification(
       newStatus === 'blocked' ? '🔒 Shop Blocked' : '🔓 Shop Unblocked',
@@ -2840,25 +2957,25 @@ async function deleteShopByAdmin(shopId){
     return;
   }
   const confirmed = await showConfirmDialog(
-    `Are you sure you want to permanently delete the shop "${shopId}"? This will remove all its products, sales, customers, and settings. This action cannot be undone!`,
-    { danger: true, icon: '⚠️', title: 'Delete Shop', okLabel: 'Yes, Delete Permanently' }
+    `Delete this shop (${shopDisplayName(findAdminShop(shopId) || {id:shopId})})? It disappears for the owner at once, but is kept for 30 days in "Deleted Shops" where you can restore it.`,
+    { danger: true, icon: '⚠️', title: 'Delete Shop', okLabel: 'Yes, Delete' }
   );
   if(!confirmed) return;
 
   try {
-    await window.Firebase.deleteShop(shopId);
+    await window.Firebase.softDeleteShop(shopId);
 
     await window.Firebase.createAdminNotification(
       '🗑️ Shop Deleted',
-      `${shopId} has been permanently deleted`,
+      `${shopId} was moved to Deleted Shops (kept 30 days)`,
       'danger'
     );
 
-    // লগ করা
-    await window.Firebase.logAdminAction('Deleted Shop', shopId, shopId, 'Permanently deleted');
+    await window.Firebase.logAdminAction('Deleted Shop', shopId, shopId, 'Moved to recycle bin');
 
-    showAlertDialog('Shop deleted successfully.', { icon: '✅' });
-    renderAdminPanel();
+    showAlertDialog('Shop deleted. You can restore it from "Deleted Shops" within 30 days.', { icon: '✅' });
+    _adminSelected.delete(shopId);
+    refreshAdminPanel();
   } catch(e) {
     showAlertDialog('Failed to delete shop. Please try again.');
     console.error(e);
@@ -2869,7 +2986,7 @@ async function exportAdminCSV(){
   if(currentUid !== SUPER_ADMIN_UID) return;
   try {
     const shopsRaw = await loadAdminShopsWithStaff();
-    let csv = 'Shop Name,Owner Email,Status,Plan,Expiry,Payment,Products,Sales,Staff,Last Updated\n';
+    let csv = 'Shop Name,Owner Email,Status,Plan,Expiry,Payment,Products,Sales,Staff,Data Used %,Last Active,Last Updated\n';
     shopsRaw.forEach(s => {
       const stateData = s.data || {};
       const shopName = stateData.settings?.storeName || s.id;
@@ -2878,7 +2995,7 @@ async function exportAdminCSV(){
       const staffCount = s.staffCount || 0;
       const updated = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : 'Never';
       const status = s.status === 'blocked' ? 'Blocked' : 'Active';
-      csv += `"${shopName}","${s.ownerEmail || 'N/A'}","${status}","${s.planType || 'Free'}","${s.expiryDate || 'No Expiry'}","${s.paymentStatus || 'Paid'}",${productCount},${salesCount},${staffCount},"${updated}"\n`;
+      csv += `"${shopName}","${s.ownerEmail || 'N/A'}","${status}","${s.planType || 'Free'}","${s.expiryDate || 'No Expiry'}","${s.paymentStatus || 'Paid'}",${productCount},${salesCount},${staffCount},${Math.round((s.sizeBytes||0)/ADMIN_DOC_LIMIT*100)},"${s.lastLoginAt ? new Date(s.lastLoginAt).toLocaleString() : 'Never'}","${updated}"\n`;
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -2928,7 +3045,7 @@ function renderPaymentFields(){
   }
   const qp = document.getElementById('quickPayGrid');
   if(qp){
-    qp.innerHTML = PAYMENT_METHODS.map(m=>`<button onclick="quickPay('${m.key}')">Full ${m.label}</button>`).join('') + `<button onclick="quickPay('due')">Full Due</button>`;
+    qp.innerHTML = PAYMENT_METHODS.map(m=>`<button onclick="quickPay('${m.key}')">Full ${m.label}</button>`).join('') + `<button data-feat="ledger" onclick="quickPay('due')">Full Due</button>`;
   }
 }
 /* ===================== AUTH / FIREBASE BOOTSTRAP ===================== */
@@ -2962,7 +3079,7 @@ function showAppLoadingError(msg){
   const act = document.getElementById('appLoadingActions'); if(act) act.style.display = '';
 }
 /* ---- Blocked / no access: the server (Firestore rules) refuses a blocked shop, the app shows this message ---- */
-function showAccessBlocked(){
+function showAccessBlocked(msg){
   _authInitSeq++;                                   // cancel any load in progress
   if(unsubscribeState){ try{ unsubscribeState(); }catch(e){} unsubscribeState = null; }
   document.getElementById('appRoot').style.display = 'none';
@@ -2970,18 +3087,134 @@ function showAccessBlocked(){
   if(el) el.classList.add('show');
   clearTimeout(_loadSlowTimer); clearTimeout(_loadFailTimer);
   const t = document.getElementById('appLoadingText');
-  if(t) t.textContent = 'Your account is blocked or has no access. Please contact the administrator.';
+  if(t) t.textContent = msg || 'Your account is blocked or has no access. Please contact the administrator.';
   const act = document.getElementById('appLoadingActions');
   if(act) act.style.display = '';
   const retry = document.getElementById('appLoadingRetryBtn'); if(retry) retry.style.display = 'none';
+  // the administrator's own message (reason + contact), if one was written for this shop
+  try{
+    window.Firebase.getShopNotice(currentShopId).then(n=>{
+      if(n && n.blocked && n.message && t) t.textContent = n.message + (n.contact ? '\nContact: ' + n.contact : '');
+    });
+  }catch(e){}
+}
+/* ---- Maintenance mode (set by the Super Admin for everyone) ---- */
+function showMaintenance(msg){
+  document.getElementById('appRoot').style.display = 'none';
+  const el = document.getElementById('appLoading');
+  if(el) el.classList.add('show');
+  clearTimeout(_loadSlowTimer); clearTimeout(_loadFailTimer);
+  const t = document.getElementById('appLoadingText');
+  if(t) t.textContent = msg || 'The software is under maintenance. Please try again in a little while.';
+  const act = document.getElementById('appLoadingActions');
+  if(act) act.style.display = '';
+  const retry = document.getElementById('appLoadingRetryBtn');
+  if(retry){ retry.style.display = ''; retry.onclick = function(){ location.reload(); }; }
 }
 function onStateListenerError(err){
   if(err && err.code === 'permission-denied' && !isImpersonating) showAccessBlocked();
+}
+/* ================= PLAN, EXPIRY, LIMITS, ANNOUNCEMENTS (shop side) ================= */
+let shopMeta = {};          // plan, expiry, limits … set by the Super Admin
+let shopLimits = null;      // {products, staff} — 0 or missing = unlimited
+let appConfig = null;       // plans, expiry rules, maintenance (appConfig/main)
+let readOnlyMode = false;   // true after the plan expired (when the Super Admin chose "view only")
+let _announcements = [];
+let _planBannerItems = [];
+let _policyTimer = null;
+function daysBetweenISO(fromIso, toIso){
+  const a = new Date(fromIso + 'T00:00:00'), b = new Date(toIso + 'T00:00:00');
+  return Math.round((b - a) / 86400000);
+}
+function applyShopMeta(meta, rerender){
+  shopMeta = meta || {};
+  shopLimits = (meta && meta.limits) || null;
+  applyFeatures(meta ? meta.features : null, rerender);
+  if(rerender !== false) enforceAccessPolicy();
+}
+function checkLimit(kind, current){
+  const lim = shopLimits && +shopLimits[kind];
+  if(lim > 0 && current >= lim){
+    showAlertDialog(`Your plan allows up to ${lim} ${kind}. Please contact the administrator to upgrade your plan.`, {icon:'📦', title:'Plan limit reached'});
+    return true;
+  }
+  return false;
+}
+function renderBanners(){
+  const box = document.getElementById('planBanner');
+  if(!box) return;
+  const parts = _planBannerItems.map(i => `<div class="pb-item ${i.level}"><span>${escapeHtml(i.text)}</span></div>`);
+  _announcements.forEach(a => parts.push(`<div class="pb-item ${a.level === 'warning' ? 'warning' : 'info'}"><span><b>${escapeHtml(a.title || 'Notice')}</b>${a.message ? ' — ' + escapeHtml(a.message) : ''}</span><button class="link" onclick="dismissAnnouncement('${escapeJsAttr(a.id)}')" title="Hide">✕</button></div>`));
+  box.innerHTML = parts.join('');
+  box.style.display = parts.length ? '' : 'none';
+}
+function enforceAccessPolicy(){
+  readOnlyMode = false;
+  _planBannerItems = [];
+  if(!currentUid || currentUid === SUPER_ADMIN_UID){ renderBanners(); return; }
+  const cfg = appConfig || {};
+  if(cfg.maintenance && cfg.maintenance.on){ showMaintenance(cfg.maintenance.message); return; }
+  const ex = Object.assign({graceDays:3, action:'warn', remindDays:7}, cfg.expiry || {});
+  const exp = shopMeta && shopMeta.expiryDate;
+  if(exp){
+    const daysLeft = daysBetweenISO(toLocalISODate(new Date()), exp);
+    if(daysLeft >= 0 && daysLeft <= ex.remindDays){
+      _planBannerItems.push({level:'info', text:`Your plan ends in ${daysLeft} day(s) (${exp}). Please renew to avoid interruption.`});
+    } else if(daysLeft < 0){
+      const over = -daysLeft;
+      if(over <= ex.graceDays){
+        _planBannerItems.push({level:'warning', text:`Your plan expired on ${exp}. Please renew within ${ex.graceDays - over + 1} day(s).`});
+      } else if(ex.action === 'block'){
+        showAccessBlocked('Your plan has expired. Please renew to continue using the software.');
+        return;
+      } else if(ex.action === 'readonly'){
+        readOnlyMode = true;
+        _planBannerItems.push({level:'danger', text:`Your plan expired on ${exp}. The software is in view-only mode until you renew.`});
+      } else {
+        _planBannerItems.push({level:'danger', text:`Your plan expired on ${exp}. Please renew.`});
+      }
+    }
+  }
+  renderBanners();
+}
+async function loadAnnouncements(){
+  try{
+    const list = await window.Firebase.listAnnouncements(15);
+    const now = Date.now();
+    let dismissed = [];
+    try{ dismissed = JSON.parse(localStorage.getItem('sbAnnDismissed') || '[]'); }catch(e){}
+    _announcements = list.filter(a => (!a.expiresAt || a.expiresAt > now) && !dismissed.includes(a.id)
+      && (a.target !== 'shops' || (a.shopIds || []).includes(currentShopId)));
+    renderBanners();
+  }catch(e){ console.warn('Announcements not loaded', e); }
+}
+function dismissAnnouncement(id){
+  try{
+    const d = JSON.parse(localStorage.getItem('sbAnnDismissed') || '[]'); d.push(id);
+    localStorage.setItem('sbAnnDismissed', JSON.stringify(d.slice(-100)));
+  }catch(e){}
+  _announcements = _announcements.filter(a => a.id !== id);
+  renderBanners();
+}
+// after login: read the plans/expiry rules/maintenance flag + announcements (2 small reads), note the login time, then re-check every 10 minutes
+async function loadAppPolicy(){
+  if(currentUid === SUPER_ADMIN_UID) return;
+  const refresh = async () => {
+    try{ appConfig = await window.Firebase.getAppConfig(); }catch(e){ console.warn('Config not loaded', e); }
+    enforceAccessPolicy();
+  };
+  await refresh();
+  loadAnnouncements();
+  window.Firebase.touchLogin(currentShopId);
+  clearInterval(_policyTimer);
+  _policyTimer = setInterval(refresh, 10 * 60 * 1000);
 }
 function retryAuthInit(){
   if(_lastAuthUser) initAfterAuth(_lastAuthUser); else location.reload();
 }
 function showLoginScreen(msg){
+  clearInterval(_policyTimer); appConfig = null; _announcements = [];
+  applyShopMeta(null, false); readOnlyMode = false; _planBannerItems = []; renderBanners();
   hideAppLoading();
   document.getElementById('appRoot').style.display = 'none';
   document.getElementById('loginModal').classList.add('show');
@@ -3059,9 +3292,10 @@ async function doLogout(){
   window.Firebase.logout();
 }
 function getEffectiveScreens(){
-  return currentRole==='Admin'
+  const base = currentRole==='Admin'
     ? PERMISSION_SCREENS.map(s=>s.key)
     : (Array.isArray(currentPermissions) && currentPermissions.length ? currentPermissions : (ROLE_DEFAULT_PERMISSIONS[currentRole] || []));
+  return base.filter(k => featureOn(k));   // a module switched off by the Super Admin disappears for everyone in that shop
 }
 // কোন স্ক্রিন খোলা যাবে — Admin Panel শুধু সুপার অ্যাডমিন, বাকিগুলো রোল/পারমিশন অনুযায়ী
 function canOpenScreen(id){
@@ -3124,6 +3358,7 @@ async function initAfterAuth(user){
       currentRole = 'Admin';
       currentPermissions = null;
     }
+    applyFeatures(null, false);
     applyPermissions();              // menus are decided BEFORE anything is shown
 
     const remote = await window.Firebase.loadState(currentShopId);
@@ -3135,10 +3370,13 @@ async function initAfterAuth(user){
       state = emptyState();
       await window.Firebase.saveState(currentShopId, state);
     }
+    applyShopMeta(window.Firebase.getLastMeta(), false);   // modules, limits and plan dates set by the Super Admin
+    applyPermissions();
     showApp();                       // only now the software becomes visible
     updateOnlineBanner();
     renderAll();
     hideAppLoading();
+    loadAppPolicy();                 // expiry rules, maintenance, announcements (non-blocking)
     logRegularAction('Login', 'User logged in successfully');
     refillInvoicePool();             // [স্পিড ফিক্স] প্রথম বিক্রির আগেই Invoice নম্বর রেডি
     setTimeout(optimizeStoredImages, 4000);
@@ -3150,7 +3388,7 @@ async function initAfterAuth(user){
       hydrateStateDefaults(state);
       renderAll();
       isRemoteUpdate = false;
-    }, onStateListenerError);
+    }, onStateListenerError, function(meta){ applyShopMeta(meta); showToast('Your software settings were updated by the administrator.', 'info'); });
   }catch(e){
     console.error('initAfterAuth failed', e);
     if(seq === _authInitSeq){
@@ -3196,6 +3434,7 @@ function mapImportRow(row){
   return result;
 }
 async function handleExcelImport(event){
+  if(!featureOn('importExport')) return; 
   const file = event.target.files[0];
   event.target.value = '';
   if(!file) return;
@@ -3260,6 +3499,7 @@ async function handleExcelImport(event){
   }
 }
 function downloadProductTemplate(){
+  if(!featureOn('importExport')) return;
   if(typeof XLSX === 'undefined'){ showAlertDialog('Library is loading, please try again in a moment.', {icon:'⏳'}); return; }
   const sample = [
     {Name:'Miniket Rice 5kg', SKU:'RC-5001', Purchase:320, Sell:350, Stock:24, Emoji:'🍚', Category:'Grocery', Brand:'Miniket', Unit:'Pieces (Pcs)'},
@@ -3798,6 +4038,7 @@ let lastCameraScanCode = '';
 let lastCameraScanTime = 0;
 let _camStream = null, _camTimer = null, _camVideo = null, _camBusy = false;
 async function openCameraScanner(){
+  if(!featureOn('camera')) return;
   const modal = document.getElementById('scannerModal');
   const vp = document.getElementById('scannerViewport');
   if(!modal || !vp) return;
@@ -4095,6 +4336,7 @@ async function renderAdminLogs(rethrow) {
 
 // ১. Order Hold / Resume
 function holdCurrentOrder(){
+  if(!featureOn('hold')) return;
   if(!cart.length) return showAlertDialog('Cart is empty!');
   const t = computeTotals();
   const customer = (document.getElementById('posCustomer')||{}).value || 'Walk-in Customer';
@@ -4111,6 +4353,7 @@ function holdCurrentOrder(){
   showAlertDialog('Order held successfully!', {icon:'📌', title:'Hold Success'});
 }
 function openHeldOrdersModal(){
+  if(!featureOn('hold')) return;
   renderHeldOrdersList();
   document.getElementById('heldOrdersModal').classList.add('show');
 }
@@ -4174,6 +4417,7 @@ function doResumeHeldOrder(index){
 
 // ২. Stock Adjustment (manual +/- stock with a logged reason)
 function openStockAdjustment(){
+  if(!featureOn('stockAdjust')) return;
   const items = getSellableItems();
   if(!items.length) return showAlertDialog('No products found.');
   openFormModal('Adjust Stock', [
@@ -4264,7 +4508,7 @@ function addDiscountToCart(index) {
     type: 'number', min: 0, max: cart[index].price * cart[index].qty
   }).then(val => {
     if(val !== null) {
-      cart[index].disc = Math.max(0, parseFloat(val) || 0);
+      cart[index].disc = lineDisc({price: cart[index].price, qty: cart[index].qty, disc: r2(parseFloat(val) || 0)});   // never more than the item's own amount
       renderCart();
     }
   });
@@ -4277,7 +4521,7 @@ function sendWhatsAppReceipt() {
   const d = _lastSaleData;
   let text = `🧾 *${d.storeName}*\nInvoice: ${d.invoice}\nDate: ${d.date} ${d.time}\nCustomer: ${d.customer}\n--------------------------------\n`;
   d.items.forEach(i => {
-    text += `${i.name} x ${i.qty} = ${fmt(i.price*i.qty)}\n`;
+    text += `${i.name} x ${i.qty} = ${fmt(r2(i.price*i.qty - (i.disc||0)))}${(i.disc||0) > 0 ? ' (after discount)' : ''}\n`;
   });
   text += `--------------------------------\nSubtotal: ${fmt(d.subtotal)}\nDiscount: -${fmt(d.discount)}\nVAT: +${fmt(d.vat)}\n*TOTAL: ${fmt(d.total)}*\nPaid: ${fmt(d.paid)}\nDue: ${fmt(d.due)}\n\nThank you for shopping!`;
 
@@ -4394,6 +4638,7 @@ async function enterShopByAdmin(shopId) {
     const remote = await window.Firebase.loadState(shopId);
     state = remote ? remote : emptyState();
     hydrateStateDefaults(state);
+    applyShopMeta(window.Firebase.getLastMeta(), false);   // see the shop exactly as its owner sees it
 
     renderAll();
     renderCart();
@@ -4418,6 +4663,8 @@ async function exitImpersonation() {
     const remote = await window.Firebase.loadState(currentShopId);
     state = remote ? remote : emptyState();
     hydrateStateDefaults(state);
+    applyShopMeta(null, false);
+    enforceAccessPolicy();
 
     // নিজের শপের লাইভ লিসেনার আবার চালু করা
     unsubscribeState = window.Firebase.watchState(currentShopId, function(remoteState){
@@ -4634,7 +4881,7 @@ function renderExpenseLedger(){
   const mode = selectedExpenseDate ? 'date' : expenseFilterMode;
 
   // ডিফল্ট: সব খরচ (কোনোটাই বাদ যায় না)। ফিল্টার দিলে শুধু তখনই আলাদা হয়।
-  let finalExpenses = state.cash.filter(c => c.type === 'out');
+  let finalExpenses = state.cash.filter(isOperatingExpense);   // purchases and customer refunds are in Cash Flow, not here
   let label = 'Total Expense (All)';
   if(mode === 'month'){
     const thisMonth = toLocalISODate(new Date()).slice(0,7);
@@ -5176,6 +5423,7 @@ async function quickAddTax() {
 
 /* ================= STOCK ADJUSTMENT HISTORY ================= */
 function openStockAdjustmentHistory(){
+  if(!featureOn('stockAdjust')) return;
   renderStockAdjustmentHistory();
   document.getElementById("stockAdjustmentHistoryModal").classList.add("show");
 }
@@ -5439,6 +5687,7 @@ function _exportGuard(){
   return true;
 }
 function exportProductsExcel(){
+  if(!featureOn('importExport')) return;
   if(!_exportGuard()) return;
   try{
     const {products, variations} = buildProductExportData();
@@ -5459,6 +5708,7 @@ function exportProductsExcel(){
   }
 }
 function exportProductsCSV(){
+  if(!featureOn('importExport')) return;
   if(!_exportGuard()) return;
   try{
     const {products} = buildProductExportData();
@@ -6026,4 +6276,855 @@ async function deleteAllSalesHistory(){
   renderAll();
   renderSalesHistory(true);
   showAlertDialog(n + ' sales and their accounts were deleted. A backup file was saved to your Downloads folder.', {icon:'✅', title:'History Deleted'});
+}
+
+
+/* ================= MODULES (feature switches, controlled by the Super Admin) =================
+   The Super Admin chooses, per shop, which parts of the software that shop can use. A module that is switched off is
+   hidden everywhere (menu, buttons, dashboard cards) AND blocked in code, so the shop cannot open or use it.
+   The setting lives in the shop's document beside planType/status; Firestore rules let only the Super Admin change it.
+   A shop with no setting (every existing shop) keeps everything ON, so nothing changes until you switch something off. */
+const FEATURES = [
+  {key:'customers', icon:'👥',    group:'Screens', label:'Customers',                    desc:'Customer list and picking a customer in the sale screen'},
+  {key:'ledger', icon:'📒',       group:'Screens', label:'Due / Ledger (credit sales)',  desc:'Selling on credit, collecting dues, due cards on the dashboard. Off = every sale must be paid in full'},
+  {key:'cash', icon:'💵',         group:'Screens', label:'Cash Flow',                    desc:'Daily cash in / out screen and the cash balance card'},
+  {key:'expense', icon:'🧾',      group:'Screens', label:'Expense Ledger',               desc:'Daily expense notebook'},
+  {key:'purchases', icon:'🛒',    group:'Screens', label:'Purchases & Suppliers',        desc:'Stock-in from suppliers, purchase returns'},
+  {key:'returns', icon:'↩️',      group:'Screens', label:'Sales Return / Exchange',      desc:'Customer returns and exchanges'},
+  {key:'history', icon:'🕘',      group:'Screens', label:'Sales History',                desc:'List of all sales, with delete'},
+  {key:'reports', icon:'📊',      group:'Screens', label:'Reports',                      desc:'Sales reports and CSV export'},
+  {key:'barcodePrint', icon:'🏷️', group:'Screens', label:'Barcode Label Printing',       desc:'Barcode Print screen and Label buttons'},
+  {key:'variants', icon:'🧩',     group:'Tools',   label:'Product Variants',             desc:'Sizes / weights per product (e.g. 16cm, 20cm)'},
+  {key:'discount', icon:'🎁',     group:'Tools',   label:'Discounts & Offers',           desc:'Cart discount, item discount, automatic and shop-wide offers'},
+  {key:'vat', icon:'🧮',          group:'Tools',   label:'VAT / Tax Rates',              desc:'VAT percent in the sale screen and tax rates on products'},
+  {key:'hold', icon:'⏸️',         group:'Tools',   label:'Hold / Resume Orders',         desc:'Park a sale and continue it later'},
+  {key:'stockAdjust', icon:'📦',  group:'Tools',   label:'Stock Adjustment',             desc:'Manual stock corrections and their history'},
+  {key:'catalog', icon:'🗂️',      group:'Tools',   label:'Categories / Brands / Units',  desc:'Product grouping fields and their manager'},
+  {key:'importExport', icon:'📤', group:'Tools',   label:'Excel / CSV Import & Export',  desc:'Bulk product import, template and export buttons'},
+  {key:'camera', icon:'📷',       group:'Tools',   label:'Camera Barcode Scanner',       desc:'Scan with the phone / laptop camera in the sale screen'},
+  {key:'staff', icon:'🧑‍💼',        group:'Tools',   label:'Staff Accounts & Permissions', desc:'Adding staff users with their own logins'},
+  {key:'autoPrint', icon:'🖨️', group:'Tools',   label:'Auto-print receipt',           desc:'Pay prints the receipt at once, with no receipt page. OFF unless you switch it on for the shop', defaultOff:true}
+];
+const FEATURE_PRESETS = {
+  basic:    {label:'Basic',    on:['expense','reports','history','barcodePrint']},
+  standard: {label:'Standard', on:['expense','reports','history','barcodePrint','customers','ledger','cash','purchases','returns','discount','hold','stockAdjust','catalog','importExport']},
+  full:     {label:'Full',     on:FEATURES.filter(x=>!x.defaultOff).map(x=>x.key)}   // auto-print is never part of a preset: switch it on per shop
+};
+// Which page elements belong to which module: [selector, optional parent to hide instead]
+const FEATURE_TARGETS = {
+  ledger:       [["#statTodayDue",".card"], ["#dueCustomersRows",".panel"], ["button[onclick=\"show('ledger')\"]"], ["#dueShow",".totalrow"]],
+  expense:      [["#statTodayExpense",".card"]],
+  cash:         [["#statCashBalance",".card"]],
+  customers:    [["#posCustomer",".field"]],
+  reports:      [["button[onclick=\"show('reports')\"]"]],
+  barcodePrint: [["button[onclick=\"printAllBarcodeLabels()\"]"]],
+  variants:     [["#pf_type",".field"], ["#pf_variableSection"]],
+  discount:     [["#discountValue",".field"], ["#discountShow",".totalrow"], ["#offersList",".panel"], ["#settingDefaultDiscount",".field"], ["#pf_autoDiscType",".field"]],
+  vat:          [["#vatPercent",".field"], ["#vatShow",".totalrow"], ["#taxRatesList",".panel"], ["#pf_tax",".field"]],
+  hold:         [["button[onclick=\"holdCurrentOrder()\"]"], ["button[onclick^=\"openHe\"]"]],
+  stockAdjust:  [["button[onclick=\"openStockAdjustment()\"]"], ["button[onclick=\"openStockAdjustmentHistory()\"]"]],
+  catalog:      [["button[onclick=\"openManageMeta()\"]"], ["#pf_category",".field"], ["#pf_brand",".field"], ["#pf_unit",".field"]],
+  importExport: [["button[onclick=\"downloadProductTemplate()\"]"], ["button[onclick=\"exportProductsExcel()\"]"], ["button[onclick=\"exportProductsCSV()\"]"], ["button[onclick^=\"document.getElementById('excelImportInput')\"]"]],
+  camera:       [["button[onclick=\"openCameraScanner()\"]"]],
+  staff:        [["#addUserBtn",".panel"]],
+  autoPrint:    [["#settingAutoPrintToggle",".field"], ["button[onclick=\"showLastReceipt()\"]"]]
+};
+let shopFeatures = null;   // null = everything on
+function featureDef(key){ return FEATURES.find(x => x.key === key); }
+// normal modules are ON unless switched off; "defaultOff" modules (auto-print) are OFF unless the Super Admin switched them on
+function featureValue(f, key){
+  const d = featureDef(key);
+  if(d && d.defaultOff) return !!(f && f[key] === true);
+  return !f || f[key] !== false;
+}
+function featureOn(key){ return featureValue(shopFeatures, key); }
+function enabledFeatureCount(f){ return FEATURES.filter(x => featureValue(f, x.key)).length; }
+function featureCountBadge(s){
+  if(!s.features) return '';
+  const isDefault = FEATURES.every(x => featureValue(s.features, x.key) === featureValue(null, x.key));
+  if(isDefault) return '';
+  return ` <span class="pill" title="Modules switched on">${enabledFeatureCount(s.features)}/${FEATURES.length} modules</span>`;
+}
+function ensureFeatureStyle(){
+  if(document.getElementById('featureStyle')) return;
+  const st = document.createElement('style');
+  st.id = 'featureStyle';
+  st.textContent = FEATURES.map(f => `body[data-off~="${f.key}"] [data-feat="${f.key}"]{display:none !important}`).join('\n');
+  document.head.appendChild(st);
+}
+function stampFeatureTargets(){
+  Object.keys(FEATURE_TARGETS).forEach(feat=>{
+    FEATURE_TARGETS[feat].forEach(([sel, parent])=>{
+      document.querySelectorAll(sel).forEach(el=>{
+        const t = parent ? el.closest(parent) : el;
+        if(t) t.setAttribute('data-feat', feat);
+      });
+    });
+  });
+}
+function applyFeatures(f, rerender){
+  shopFeatures = (f && typeof f === 'object') ? f : null;
+  const off = FEATURES.filter(x => !featureOn(x.key)).map(x => x.key).join(' ');
+  if(off) document.body.setAttribute('data-off', off); else document.body.removeAttribute('data-off');
+  if(rerender === false) return;
+  try{ applyPermissions(); if(state) renderAll(); }catch(e){ console.warn('applyFeatures re-render failed', e); }
+}
+ensureFeatureStyle();
+stampFeatureTargets();
+
+/* ---- Super Admin: choose modules for a shop ---- */
+let _featDraftShopId = null;
+function openShopFeatures(shopId){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = (_adminShopsCache||[]).find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
+  if(!s){ showAlertDialog('Shop not found — please refresh.'); return; }
+  _featDraftShopId = shopId;
+  const shopName = (s.data && s.data.settings && s.data.settings.storeName) || s.ownerEmail || shopId;
+  document.getElementById('featuresShopName').textContent = shopName;
+  const cur = s.features || {};
+  let html = '', group = '';
+  FEATURES.forEach(ft=>{
+    if(ft.group !== group){ group = ft.group; html += `<div class="feat-group">${group === 'Screens' ? 'Menu screens' : 'Tools inside the screens'}</div>`; }
+    html += `<label class="feat-row"><input type="checkbox" data-fkey="${ft.key}" ${featureValue(cur, ft.key) ? 'checked' : ''}><span class="feat-text"><b>${escapeHtml(ft.label)}</b><small>${escapeHtml(ft.desc)}</small></span></label>`;
+  });
+  document.getElementById('featuresBody').innerHTML = html;
+  document.getElementById('featuresModal').classList.add('show');
+}
+function closeShopFeatures(){ document.getElementById('featuresModal').classList.remove('show'); }
+function applyFeaturePreset(name){
+  const p = FEATURE_PRESETS[name]; if(!p) return;
+  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ i.checked = p.on.includes(i.dataset.fkey); });
+}
+function featuresSelectAll(v){
+  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ i.checked = !!v; });
+}
+async function saveShopFeatures(){
+  if(currentUid !== SUPER_ADMIN_UID){ showAlertDialog('Unauthorized action.'); return; }
+  const shopId = _featDraftShopId; if(!shopId) return;
+  const features = {};
+  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ features[i.dataset.fkey] = i.checked; });
+  const s = (_adminShopsCache||[]).find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
+  const shopName = (s && s.data && s.data.settings && s.data.settings.storeName) || shopId;
+  const offList = FEATURES.filter(x=>!features[x.key]).map(x=>x.label);
+  try{
+    await window.Firebase.setShopFeatures(shopId, features);
+    await window.Firebase.logAdminAction('Modules Updated', shopId, shopName, offList.length ? 'Off: ' + offList.join(', ') : 'All modules on');
+    closeShopFeatures();
+    showToast('✅ Modules saved for ' + shopName, 'success');
+    refreshAdminPanel();
+  }catch(e){
+    console.error(e);
+    showAlertDialog('Could not save the modules: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'});
+  }
+}
+
+
+/* ================= SUPER ADMIN TOOLS: plans, payments, notes, block message, backup, announcements, rules, new shop, recycle bin ================= */
+const ADMIN_DOC_LIMIT = 1000000;      // a shop's data lives in ONE Firestore document (limit ~1 MB)
+let _adminCfg = {}, _adminNotes = {}, _adminSelected = new Set(), _adminAutoBlockAt = 0;
+function todayISO(){ return toLocalISODate(new Date()); }
+function addMonthsISO(iso, n){
+  const d = new Date((iso || todayISO()) + 'T00:00:00'), day = d.getDate();
+  d.setMonth(d.getMonth() + n);
+  if(d.getDate() !== day) d.setDate(0);          // 31 Jan + 1 month = 28/29 Feb
+  return toLocalISODate(d);
+}
+function renewBase(expiry){ const t = todayISO(); return (expiry && expiry > t) ? expiry : t; }   // renew from today if already expired
+function agoText(ms){
+  const mins = Math.floor((Date.now() - ms) / 60000);
+  if(mins < 2) return 'just now';
+  if(mins < 60) return mins + ' min ago';
+  const hrs = Math.floor(mins / 60);
+  if(hrs < 24) return hrs + ' hr ago';
+  const days = Math.floor(hrs / 24);
+  return days + ' day' + (days > 1 ? 's' : '') + ' ago';
+}
+function presetObj(name){ const on = FEATURE_PRESETS[name].on, o = {}; FEATURES.forEach(f => { o[f.key] = on.includes(f.key); }); return o; }
+function allFeaturesObj(v){ const o = {}; FEATURES.forEach(f => { o[f.key] = !!v; }); return o; }
+function defaultPlans(){
+  return [
+    {id:'free',     name:'Free',     price:0, period:'Monthly', features:presetObj('basic'),    limits:{products:200, staff:1}},
+    {id:'standard', name:'Standard', price:0, period:'Monthly', features:presetObj('standard'), limits:{products:0, staff:3}},
+    {id:'premium',  name:'Premium',  price:0, period:'Monthly', features:presetObj('full'),     limits:{products:0, staff:0}}
+  ];
+}
+function getPlans(){ return (_adminCfg && Array.isArray(_adminCfg.plans) && _adminCfg.plans.length) ? _adminCfg.plans : defaultPlans(); }
+function planByName(n){ return getPlans().find(p => p.name === n); }
+function findAdminShop(id){ return (_adminShopsRaw || []).find(x => x.id === id) || (_adminShopsCache || []).find(x => x.id === id); }
+function shopDisplayName(s){ return (s.data && s.data.settings && s.data.settings.storeName) || s.ownerEmail || s.id; }
+async function loadAdminExtras(){
+  try{ _adminCfg = await window.Firebase.getAppConfig(); }catch(e){ console.warn('Config not loaded', e); _adminCfg = _adminCfg || {}; }
+  try{ _adminNotes = await window.Firebase.getAllShopNotes(); }catch(e){ console.warn('Notes not loaded', e); _adminNotes = _adminNotes || {}; }
+  populatePlanSelects();
+}
+function populatePlanSelects(){
+  const names = getPlans().map(p => p.name);
+  const f = document.getElementById('adminPlanFilter');
+  if(f){
+    const cur = f.value, legacy = new Set();
+    (_adminShopsRaw || []).forEach(s => { if(s.planType && !names.includes(s.planType)) legacy.add(s.planType); });
+    f.innerHTML = '<option value="">All Plans</option>' + names.concat([...legacy]).map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+    f.value = cur;
+  }
+  const b = document.getElementById('bulkPlanSel');
+  if(b) b.innerHTML = names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+}
+function updateAdminSummaryCards(shops){
+  const today = todayISO(), month = today.slice(0, 7);
+  let expiring = 0, income = 0, expected = 0;
+  (shops || []).forEach(s => {
+    if(s.expiryDate && s.expiryDate >= today && s.status !== 'blocked'){
+      const d = daysBetweenISO(today, s.expiryDate);
+      if(d <= 7) expiring++;
+      if(d <= 30){ const p = planByName(s.planType); if(p) expected += (+p.price || 0); }
+    }
+  });
+  Object.keys(_adminNotes || {}).forEach(id => {
+    ((_adminNotes[id] || {}).payments || []).forEach(p => { if(String(p.date || '').slice(0, 7) === month) income += (+p.amount || 0); });
+  });
+  setText('adminExpiring', expiring);
+  setText('adminIncomeMonth', fmt(income));
+  setText('adminExpected', fmt(expected));
+}
+function adminSpecialMatch(s, f){
+  if(!f) return true;
+  const today = todayISO();
+  if(f === 'expiring7') return !!s.expiryDate && s.expiryDate >= today && daysBetweenISO(today, s.expiryDate) <= 7;
+  if(f === 'expired') return !!s.expiryDate && s.expiryDate < today;
+  if(f === 'blocked') return s.status === 'blocked';
+  if(f === 'inactive30') return !s.lastLoginAt || (Date.now() - s.lastLoginAt) > 30 * 86400000;
+  if(f === 'bigdata') return (s.sizeBytes || 0) / ADMIN_DOC_LIMIT >= 0.7;
+  return true;
+}
+function adminQuickFilter(v){
+  const el = document.getElementById('adminSpecialFilter');
+  if(el){ el.value = v; renderAdminPanel({useCache:true}); }
+}
+// Auto-block: when switched on in Rules, a shop whose plan expired beyond the grace days is blocked (with a message) when you open/refresh this panel
+async function adminAutoBlockSweep(shops){
+  const ex = (_adminCfg && _adminCfg.expiry) || {};
+  if(!ex.autoBlock || Date.now() - _adminAutoBlockAt < 10 * 60 * 1000) return;
+  _adminAutoBlockAt = Date.now();
+  const today = todayISO(), grace = +ex.graceDays || 0;
+  const due = (shops || []).filter(s => s.id !== currentUid && s.status !== 'blocked' && s.expiryDate && daysBetweenISO(s.expiryDate, today) > grace);
+  if(!due.length) return;
+  try{
+    for(const s of due){
+      await window.Firebase.setShopStatus(s.id, 'blocked');
+      await window.Firebase.setShopNotice(s.id, {blocked:true, message:`Your plan expired on ${s.expiryDate}. Please renew to continue.`, contact:(_adminCfg.supportContact || '')});
+      await window.Firebase.logAdminAction('Auto-blocked', s.id, shopDisplayName(s), 'Plan expired ' + s.expiryDate);
+      s.status = 'blocked';
+    }
+    showToast(`🔒 ${due.length} expired shop(s) were blocked automatically.`, 'info');
+    renderAdminPanel({useCache:true});
+  }catch(e){ console.warn('Auto-block failed', e); }
+}
+
+/* ---- selection + bulk actions ---- */
+function adminToggleSel(id, on){ if(on) _adminSelected.add(id); else _adminSelected.delete(id); adminUpdateBulkBar(); }
+function adminToggleAll(on){
+  (_adminShopsCache || []).forEach(s => { if(on) _adminSelected.add(s.id); else _adminSelected.delete(s.id); });
+  document.querySelectorAll('#adminShopsTableBody input[type=checkbox]').forEach(cb => { cb.checked = !!on; });
+  adminUpdateBulkBar();
+}
+function adminClearSelection(){ _adminSelected.clear(); const all = document.getElementById('adminSelectAll'); if(all) all.checked = false; document.querySelectorAll('#adminShopsTableBody input[type=checkbox]').forEach(cb => { cb.checked = false; }); adminUpdateBulkBar(); }
+function adminUpdateBulkBar(){
+  const bar = document.getElementById('adminBulkBar'); if(!bar) return;
+  const n = _adminSelected.size;
+  bar.style.display = n ? '' : 'none';
+  setText('adminBulkCount', n + ' selected');
+}
+async function bulkRenew(months){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const ids = [..._adminSelected]; if(!ids.length) return;
+  const ok = await showConfirmDialog(`Extend ${ids.length} shop(s) by ${months} month(s)? An expired shop is renewed from today; the others from their current expiry date.`, {icon:'🔁', title:'Renew', okLabel:'Renew'});
+  if(!ok) return;
+  try{
+    for(const id of ids){
+      const s = findAdminShop(id); if(!s) continue;
+      const exp = addMonthsISO(renewBase(s.expiryDate), months);
+      await window.Firebase.setShopAdminFields(id, {expiryDate:exp, paymentStatus:'Paid'});
+      await window.Firebase.logAdminAction('Renewed', id, shopDisplayName(s), `+${months} month(s) → ${exp}`);
+    }
+    showToast(`✅ ${ids.length} shop(s) renewed`, 'success');
+    adminClearSelection(); refreshAdminPanel();
+  }catch(e){ console.error(e); showAlertDialog('Some shops could not be renewed: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function bulkApplyPlan(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const ids = [..._adminSelected]; if(!ids.length) return;
+  const name = document.getElementById('bulkPlanSel').value, plan = planByName(name);
+  if(!plan) return;
+  const ok = await showConfirmDialog(`Give the plan "${name}" to ${ids.length} shop(s)? Their modules and limits are replaced with this plan's.`, {icon:'📦', title:'Apply plan', okLabel:'Apply'});
+  if(!ok) return;
+  try{
+    for(const id of ids){
+      await window.Firebase.setShopAdminFields(id, {planType:name, features:plan.features || null, limits:plan.limits || null});
+      await window.Firebase.logAdminAction('Plan Updated', id, shopDisplayName(findAdminShop(id) || {id}), 'Plan → ' + name);
+    }
+    showToast(`✅ Plan applied to ${ids.length} shop(s)`, 'success');
+    adminClearSelection(); refreshAdminPanel();
+  }catch(e){ console.error(e); showAlertDialog('Failed: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function bulkBlock(block){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const ids = [..._adminSelected].filter(id => id !== currentUid); if(!ids.length) return;
+  const ok = await showConfirmDialog(`${block ? 'Block' : 'Unblock'} ${ids.length} shop(s)?`, {danger:block, title: block ? 'Block shops' : 'Unblock shops'});
+  if(!ok) return;
+  try{
+    for(const id of ids){
+      await window.Firebase.setShopStatus(id, block ? 'blocked' : 'active');
+      await window.Firebase.setShopNotice(id, block ? {blocked:true, message:'Your account has been blocked. Please contact the administrator.', contact:(_adminCfg.supportContact || '')} : {blocked:false, message:''});
+      await window.Firebase.logAdminAction(block ? 'Blocked' : 'Unblocked', id, shopDisplayName(findAdminShop(id) || {id}), 'Bulk');
+    }
+    showToast(`✅ ${ids.length} shop(s) ${block ? 'blocked' : 'unblocked'}`, 'success');
+    adminClearSelection(); refreshAdminPanel();
+  }catch(e){ console.error(e); showAlertDialog('Failed: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+function bulkAnnounce(){ openAnnounceModal([..._adminSelected]); }
+
+/* ---- Shop Manager (one window per shop) ---- */
+let _smShopId = null, _smTab = 'plan';
+const SM_TABS = [['plan','Plan','📅'], ['modules','Modules','🧩'], ['notes','Notes','📝'], ['block','Block','🔒'], ['backup','Backup','💾']];
+function openShopManager(shopId, tab){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  if(!findAdminShop(shopId)){ showAlertDialog('Shop not found — please refresh.'); return; }
+  _smShopId = shopId; _smTab = tab || 'plan';
+  document.getElementById('shopMgrModal').classList.add('show');
+  smRender();
+}
+function closeShopManager(){ document.getElementById('shopMgrModal').classList.remove('show'); _smShopId = null; }
+function smSetTab(t){ _smTab = t; smRender(); }
+function smRender(){
+  const s = findAdminShop(_smShopId); if(!s) return;
+  document.getElementById('smTitle').textContent = shopDisplayName(s);
+  document.getElementById('smSub').textContent = s.ownerEmail || '';
+  const today = todayISO(), blocked = s.status === 'blocked';
+  const dl = s.expiryDate ? daysBetweenISO(today, s.expiryDate) : null;
+  const pct = Math.round((s.sizeBytes || 0) / ADMIN_DOC_LIMIT * 100);
+  const chips = [
+    `<span class="sm-chip">📦 ${escapeHtml(s.planType || 'Free')}</span>`,
+    dl === null ? '<span class="sm-chip">♾ No expiry</span>' : (dl < 0 ? `<span class="sm-chip bad">⛔ Expired ${-dl}d ago</span>` : `<span class="sm-chip${dl <= 7 ? ' warn' : ''}">📅 ${dl}d left</span>`),
+    `<span class="sm-chip${blocked ? ' bad' : ''}">${blocked ? '🔒 Blocked' : '✅ Active'}</span>`,
+    `<span class="sm-chip${pct >= 90 ? ' bad' : (pct >= 70 ? ' warn' : '')}">💾 ${pct}% data</span>`,
+    `<span class="sm-chip">🧩 ${enabledFeatureCount(s.features)}/${FEATURES.length} modules</span>`
+  ];
+  document.getElementById('smChips').innerHTML = chips.join('');
+  document.getElementById('smTabs').innerHTML = SM_TABS.map(([k, l, ic]) => `<button class="sm-tab${_smTab === k ? ' active' : ''}" onclick="smSetTab('${k}')">${ic} ${l}</button>`).join('');
+  const body = document.getElementById('smBody');
+  if(_smTab === 'plan') body.innerHTML = smPlanHTML(s);
+  else if(_smTab === 'modules') body.innerHTML = smModulesHTML(s);
+  else if(_smTab === 'notes') body.innerHTML = smNotesHTML(s);
+  else if(_smTab === 'block') body.innerHTML = smBlockHTML(s);
+  else body.innerHTML = smBackupHTML(s);
+}
+function smAfterChange(){ updateAdminSummaryCards(_adminShopsRaw); renderAdminPanel({useCache:true}); smRender(); }
+// --- plan & payments
+function smPlanHTML(s){
+  const names = getPlans().map(p => p.name), cur = s.planType || 'Free';
+  if(!names.includes(cur)) names.push(cur);
+  const pays = ((_adminNotes[s.id] || {}).payments || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const total = pays.reduce((a, p) => a + (+p.amount || 0), 0);
+  return `
+  <div class="sm-card">
+    <h3>📅 Plan &amp; expiry</h3>
+    <div class="sm-grid">
+      <div class="field"><label>Plan</label><select id="smPlan" onchange="smPlanChanged()">${names.map(n => `<option value="${escapeHtml(n)}"${n === cur ? ' selected' : ''}>${escapeHtml(n)}</option>`).join('')}</select></div>
+      <div class="field"><label>Payment status</label><select id="smPay"><option value="Paid"${s.paymentStatus !== 'Due' ? ' selected' : ''}>Paid</option><option value="Due"${s.paymentStatus === 'Due' ? ' selected' : ''}>Due</option></select></div>
+      <div class="field full"><label>Expiry date <span class="sub">(empty = no expiry)</span></label>
+        <div class="date-row"><input type="date" id="smExpiry" value="${escapeHtml(s.expiryDate || '')}">
+        <div class="chips"><button class="chip" onclick="smAddMonths(1)">+1 mo</button><button class="chip" onclick="smAddMonths(3)">+3 mo</button><button class="chip" onclick="smAddMonths(6)">+6 mo</button><button class="chip" onclick="smAddMonths(12)">+1 year</button></div></div></div>
+    </div>
+    ${swRow('smApplyPlan', 'Also set this plan\'s modules &amp; limits', 'Replaces the shop\'s current modules and limits with the plan\'s', false)}
+    <div class="sm-actions"><button class="btn primary" onclick="smSavePlan()">Save plan</button></div>
+  </div>
+
+  <div class="sm-card">
+    <h3>💰 Payments <span class="sm-total">${fmt(total)} received</span></h3>
+    ${pays.length ? `<div class="pay-list">${pays.map(p => `<div class="pay-row"><div class="pay-amt">${fmt(p.amount || 0)}</div><div class="pay-meta"><b>${escapeHtml(p.method || '')}</b> · ${escapeHtml(p.date || '')}${p.months ? ' · +' + p.months + ' mo' : ''}${p.note ? '<br><span class="sub">' + escapeHtml(p.note) + '</span>' : ''}</div><button class="icon-x" title="Delete this record" onclick="smDeletePayment('${escapeJsAttr(p.id)}')">✕</button></div>`).join('')}</div>` : '<p class="sub" style="margin:0 0 10px">No payments recorded yet.</p>'}
+    <details class="pay-add"${pays.length ? '' : ' open'}><summary class="chip">＋ Record a payment</summary>
+      <div class="sm-grid" style="margin-top:12px">
+        <div class="field"><label>Amount (৳)</label><input type="number" id="smPayAmount" min="0" placeholder="e.g. 500"></div>
+        <div class="field"><label>Method</label><select id="smPayMethod"><option>Cash</option><option>bKash</option><option>Nagad</option><option>Rocket</option><option>Bank</option><option>Other</option></select></div>
+        <div class="field"><label>Date</label><input type="date" id="smPayDate" value="${todayISO()}"></div>
+        <div class="field"><label>Extend expiry by (months)</label><input type="number" id="smPayMonths" min="0" max="36" value="1"></div>
+        <div class="field full"><label>Note</label><input id="smPayNote" placeholder="e.g. December subscription"></div>
+      </div>
+      <div class="sm-actions"><button class="btn primary" onclick="smAddPayment()">Save payment</button></div>
+    </details>
+  </div>`;
+}
+function smPlanChanged(){
+  const s = findAdminShop(_smShopId), name = document.getElementById('smPlan').value;
+  const cb = document.getElementById('smApplyPlan');
+  if(cb) cb.checked = !!planByName(name) && name !== (s && s.planType);
+}
+function smAddMonths(n){
+  const el = document.getElementById('smExpiry');
+  el.value = addMonthsISO(renewBase(el.value), n);
+}
+async function smSavePlan(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  const planType = document.getElementById('smPlan').value;
+  const fields = {planType, expiryDate: document.getElementById('smExpiry').value || '', paymentStatus: document.getElementById('smPay').value === 'Due' ? 'Due' : 'Paid'};
+  if(document.getElementById('smApplyPlan').checked){
+    const p = planByName(planType);
+    if(p){ fields.features = p.features || null; fields.limits = p.limits || null; }
+  }
+  try{
+    await window.Firebase.setShopAdminFields(s.id, fields);
+    Object.assign(s, fields);
+    await window.Firebase.logAdminAction('Plan Updated', s.id, shopDisplayName(s), `${planType} · expiry ${fields.expiryDate || 'none'} · ${fields.paymentStatus}`);
+    showToast('✅ Plan saved', 'success');
+    smAfterChange();
+  }catch(e){ console.error(e); showAlertDialog('Could not save: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function smAddPayment(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  const amount = +document.getElementById('smPayAmount').value, months = Math.max(0, parseInt(document.getElementById('smPayMonths').value, 10) || 0);
+  if(!(amount > 0)){ showAlertDialog('Enter the amount received.', {icon:'⚠️'}); return; }
+  const entry = {id:uid(), date: document.getElementById('smPayDate').value || todayISO(), amount, method: document.getElementById('smPayMethod').value, months, note: document.getElementById('smPayNote').value.trim(), at: Date.now()};
+  const notes = _adminNotes[s.id] || {};
+  const payments = (notes.payments || []).concat([entry]);
+  try{
+    await window.Firebase.setShopNote(s.id, {payments});
+    _adminNotes[s.id] = Object.assign({}, notes, {payments});
+    if(months > 0){
+      const exp = addMonthsISO(renewBase(s.expiryDate), months);
+      await window.Firebase.setShopAdminFields(s.id, {expiryDate: exp, paymentStatus: 'Paid'});
+      s.expiryDate = exp; s.paymentStatus = 'Paid';
+    }
+    await window.Firebase.logAdminAction('Payment', s.id, shopDisplayName(s), `${fmt(amount)} via ${entry.method}${months ? ' · +' + months + ' month(s)' : ''}`);
+    showToast('✅ Payment recorded' + (months ? ' and the plan was extended' : ''), 'success');
+    smAfterChange();
+  }catch(e){ console.error(e); showAlertDialog('Could not record the payment: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function smDeletePayment(pid){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  const ok = await showConfirmDialog('Delete this payment record? (The expiry date is not changed.)', {danger:true, title:'Delete payment'});
+  if(!ok) return;
+  const notes = _adminNotes[s.id] || {};
+  const payments = (notes.payments || []).filter(p => p.id !== pid);
+  try{
+    await window.Firebase.setShopNote(s.id, {payments});
+    _adminNotes[s.id] = Object.assign({}, notes, {payments});
+    smAfterChange();
+  }catch(e){ showAlertDialog('Could not delete: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+// --- modules & limits
+function swRow(id, title, hint, checked){
+  return `<label class="mod-tile"><span class="mod-text"><b>${title}</b><small>${hint}</small></span><span class="sw"><input type="checkbox" id="${id}"${checked ? ' checked' : ''}><span class="sw-track"></span></span></label>`;
+}
+function optCards(name, options, current){
+  return `<div class="opt-cards">${options.map(o => `<label class="opt-card"><input type="radio" name="${name}" value="${o.v}"${o.v === current ? ' checked' : ''}><span class="opt-title">${o.icon ? o.icon + ' ' : ''}<b>${o.t}</b></span><small>${o.d}</small></label>`).join('')}</div>`;
+}
+function checkedVal(name, fallback){ const el = document.querySelector(`input[name="${name}"]:checked`); return el ? el.value : fallback; }
+function featureChecklistHTML(cur, prefix){
+  let html = '', group = '';
+  FEATURES.forEach(ft => {
+    if(ft.group !== group){
+      if(group) html += '</div>';
+      group = ft.group;
+      html += `<div class="mod-group">${group === 'Screens' ? 'Menu screens' : 'Tools inside the screens'}</div><div class="mod-grid">`;
+    }
+    html += `<label class="mod-tile" title="${escapeHtml(ft.desc)}"><span class="mod-ico">${ft.icon || '•'}</span><span class="mod-text"><b>${escapeHtml(ft.label)}</b><small>${escapeHtml(ft.desc)}</small></span><span class="sw"><input type="checkbox" data-${prefix}="${ft.key}" ${featureValue(cur, ft.key) ? 'checked' : ''}><span class="sw-track"></span></span></label>`;
+  });
+  return html + '</div>';
+}
+function smModulesHTML(s){
+  const lim = s.limits || {};
+  return `
+  <div class="sm-card">
+    <h3>🧩 Modules <span class="sm-total">live, even while they are logged in</span></h3>
+    <div class="chips" style="margin-bottom:12px"><span class="sub">Quick set</span>
+      <button class="chip" onclick="smPreset('basic')">Basic</button><button class="chip" onclick="smPreset('standard')">Standard</button><button class="chip" onclick="smPreset('full')">Full</button>
+      ${s.planType && planByName(s.planType) ? `<button class="chip" onclick="smPreset('plan')">Plan "${escapeHtml(s.planType)}"</button>` : ''}
+      <button class="chip ghost" onclick="smPreset('all')">All on</button><button class="chip ghost" onclick="smPreset('none')">All off</button></div>
+    <div id="smFeatBox">${featureChecklistHTML(s.features, 'sfk')}</div>
+    <p class="sub" style="margin:12px 0 0">Always on: Dashboard, New Sale / POS, Products &amp; Stock, Settings.</p>
+  </div>
+  <div class="sm-card">
+    <h3>📏 Limits <span class="sm-total">0 = unlimited</span></h3>
+    <div class="sm-grid"><div class="field"><label>Max products</label><input type="number" id="smLimProducts" min="0" value="${+lim.products || 0}"></div>
+    <div class="field"><label>Max staff accounts</label><input type="number" id="smLimStaff" min="0" value="${+lim.staff || 0}"></div></div>
+  </div>
+  <div class="sm-actions"><button class="btn primary" onclick="smSaveModules()">Save modules &amp; limits</button></div>`;
+}
+function smPreset(name){
+  const s = findAdminShop(_smShopId);
+  let obj;
+  if(name === 'all') obj = allFeaturesObj(true);
+  else if(name === 'none') obj = allFeaturesObj(false);
+  else if(name === 'plan'){ const p = planByName(s.planType); if(!p) return; obj = p.features || presetObj('full'); const l = p.limits || {}; document.getElementById('smLimProducts').value = +l.products || 0; document.getElementById('smLimStaff').value = +l.staff || 0; }
+  else obj = presetObj(name);
+  document.querySelectorAll('#smFeatBox input[data-sfk]').forEach(i => { i.checked = featureValue(obj, i.dataset.sfk); });
+}
+async function smSaveModules(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  const features = {};
+  document.querySelectorAll('#smFeatBox input[data-sfk]').forEach(i => { features[i.dataset.sfk] = i.checked; });
+  const limits = {products: Math.max(0, parseInt(document.getElementById('smLimProducts').value, 10) || 0), staff: Math.max(0, parseInt(document.getElementById('smLimStaff').value, 10) || 0)};
+  try{
+    await window.Firebase.setShopAdminFields(s.id, {features, limits});
+    s.features = features; s.limits = limits;
+    const off = FEATURES.filter(x => !features[x.key]).map(x => x.label);
+    await window.Firebase.logAdminAction('Modules Updated', s.id, shopDisplayName(s), (off.length ? 'Off: ' + off.join(', ') : 'All modules on') + ` · limits ${limits.products || '∞'}/${limits.staff || '∞'}`);
+    showToast('✅ Modules & limits saved', 'success');
+    smAfterChange();
+  }catch(e){ console.error(e); showAlertDialog('Could not save: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+// --- notes
+function smNotesHTML(s){
+  const n = _adminNotes[s.id] || {};
+  return `
+  <div class="sm-card">
+    <h3>📝 Contact &amp; private notes <span class="sm-total">the shop never sees these</span></h3>
+    <div class="sm-grid">
+      <div class="field"><label>Contact person</label><input id="smcName" value="${escapeHtml(n.contactName || '')}"></div>
+      <div class="field"><label>Phone</label><input id="smcPhone" value="${escapeHtml(n.phone || ((s.data && s.data.settings && s.data.settings.phone) || ''))}"></div>
+      <div class="field"><label>Follow-up date</label><input type="date" id="smcFollow" value="${escapeHtml(n.followUp || '')}"></div>
+      <div class="field full"><label>Notes</label><textarea id="smcNote" placeholder="Problems they reported, what you promised, when to call…">${escapeHtml(n.note || '')}</textarea></div>
+    </div>
+    <div class="sm-actions"><button class="btn primary" onclick="smSaveNotes()">Save notes</button></div>
+  </div>`;
+}
+async function smSaveNotes(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  const patch = {contactName: document.getElementById('smcName').value.trim(), phone: document.getElementById('smcPhone').value.trim(), followUp: document.getElementById('smcFollow').value || '', note: document.getElementById('smcNote').value};
+  try{
+    await window.Firebase.setShopNote(s.id, patch);
+    _adminNotes[s.id] = Object.assign({}, _adminNotes[s.id] || {}, patch);
+    showToast('✅ Notes saved', 'success');
+    smAfterChange();
+  }catch(e){ showAlertDialog('Could not save: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+// --- block with a message
+function smBlockHTML(s){
+  const blocked = s.status === 'blocked';
+  const support = (_adminCfg && _adminCfg.supportContact) || '';
+  return `
+  <div class="sm-card">
+    <h3>${blocked ? '🔒 This shop is blocked' : '🔓 This shop is active'}</h3>
+    <p class="sub" style="margin:0 0 12px">${blocked ? 'The owner sees the message below instead of the software.' : 'A blocked shop cannot open the software. It sees the message you write here.'}</p>
+    <div class="sm-grid">
+      <div class="field full"><label>Message the shop will see</label><textarea id="smBlockMsg">${escapeHtml('Your plan has expired. Please renew to continue using the software.')}</textarea></div>
+      <div class="field full"><label>Your contact (phone / WhatsApp)</label><input id="smBlockContact" value="${escapeHtml(support)}"></div>
+    </div>
+    <div class="sm-actions">${blocked
+      ? '<button class="btn primary" onclick="smBlock(false)">🔓 Unblock this shop</button><button class="btn soft" onclick="smBlock(true)">Update the message</button>'
+      : '<button class="btn danger-btn" onclick="smBlock(true)">🔒 Block this shop</button>'}</div>
+  </div>`;
+}
+async function smBlock(block){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  if(s.id === currentUid){ showAlertDialog('You cannot block your own shop.', {icon:'⚠️'}); return; }
+  const msg = document.getElementById('smBlockMsg').value.trim(), contact = document.getElementById('smBlockContact').value.trim();
+  try{
+    await window.Firebase.setShopStatus(s.id, block ? 'blocked' : 'active');
+    await window.Firebase.setShopNotice(s.id, block ? {blocked:true, message:msg || 'Your account has been blocked. Please contact the administrator.', contact} : {blocked:false, message:''});
+    await window.Firebase.createAdminNotification(block ? '🔒 Shop Blocked' : '🔓 Shop Unblocked', `${shopDisplayName(s)} has been ${block ? 'blocked' : 'unblocked'}`, block ? 'danger' : 'success');
+    await window.Firebase.logAdminAction(block ? 'Blocked' : 'Unblocked', s.id, shopDisplayName(s), block ? msg : '');
+    s.status = block ? 'blocked' : 'active';
+    showToast(block ? '🔒 Shop blocked' : '🔓 Shop unblocked', 'success');
+    smAfterChange();
+  }catch(e){ console.error(e); showAlertDialog('Failed: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+// --- backup / restore
+function smBackupHTML(s){
+  const kb = Math.round((s.sizeBytes || 0) / 1024), pct = Math.round((s.sizeBytes || 0) / ADMIN_DOC_LIMIT * 100);
+  return `
+  <div class="sm-card">
+    <h3>💾 Data size</h3>
+    <div class="plan-bar" style="height:10px"><span style="width:${Math.min(100, pct)}%;background:${pct >= 90 ? 'var(--red)' : (pct >= 70 ? '#e0a100' : 'var(--green)')}"></span></div>
+    <p class="sub" style="margin:8px 0 0"><b>${kb} KB</b> of about 1000 KB (${pct}%).${pct >= 70 ? ' <b style="color:var(--red)">Getting full — saving stops at 100%. Clean old data soon.</b>' : ''}</p>
+  </div>
+  <div class="sm-card">
+    <h3>⬇ Backup</h3>
+    <div class="sm-actions" style="margin-top:0"><button class="btn primary" onclick="smDownloadBackup()">Download backup (JSON)</button></div>
+  </div>
+  <div class="sm-card">
+    <h3>♻️ Restore</h3>
+    <p class="sub" style="margin:0 0 10px">Replaces <b>all</b> data of this shop with the file's data. Download a fresh backup first.</p>
+    <input type="file" id="smRestoreInput" accept=".json" onchange="smRestoreFile(event)">
+  </div>`;
+}
+function smDownloadBackup(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); if(!s) return;
+  _downloadTextFile('shop_backup_' + String(shopDisplayName(s)).replace(/[^\w\-]+/g, '_') + '_' + todayISO() + '.json',
+    JSON.stringify({type:'sbpos-shop-backup', version:1, shopId:s.id, shopName:shopDisplayName(s), createdAt:new Date().toISOString(), data:s.data || {}}));
+}
+async function smRestoreFile(ev){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const s = findAdminShop(_smShopId); const file = ev.target.files && ev.target.files[0]; ev.target.value = '';
+  if(!s || !file) return;
+  try{
+    const obj = JSON.parse(await file.text());
+    if(!obj || obj.type !== 'sbpos-shop-backup' || !obj.data || !Array.isArray(obj.data.products)) throw new Error('bad file');
+    const ok = await showConfirmDialog(`Replace ALL data of "${shopDisplayName(s)}" with the backup of "${obj.shopName || '?'}" (${obj.createdAt || ''})? This cannot be undone.`, {danger:true, icon:'♻️', title:'Restore backup', okLabel:'Restore'});
+    if(!ok) return;
+    await window.Firebase.restoreShopData(s.id, obj.data);
+    await window.Firebase.logAdminAction('Backup Restored', s.id, shopDisplayName(s), obj.createdAt || '');
+    showToast('✅ Backup restored', 'success');
+    refreshAdminPanel();
+  }catch(e){ showAlertDialog('This is not a valid shop backup file.', {icon:'❌'}); }
+}
+
+/* ---- Plans manager ---- */
+let _planEditIdx = null, _plansDraft = null;
+function openPlansManager(){
+  if(currentUid !== SUPER_ADMIN_UID) return; _plansDraft = getPlans().map(p => JSON.parse(JSON.stringify(p))); _planEditIdx = null; document.getElementById('plansModal').classList.add('show'); renderPlansManager(); }
+function closePlansManager(){ document.getElementById('plansModal').classList.remove('show'); }
+function renderPlansManager(){
+  const box = document.getElementById('plansBody');
+  if(_planEditIdx !== null){ box.innerHTML = planEditorHTML(_plansDraft[_planEditIdx]); return; }
+  box.innerHTML = `<div class="plan-grid">${_plansDraft.map((p, i) => {
+    const on = enabledFeatureCount(p.features), l = p.limits || {}, pct = Math.round(on / FEATURES.length * 100);
+    return `<div class="plan-tile">
+      <div class="plan-top"><b class="plan-name">${escapeHtml(p.name)}</b><span class="pill">${escapeHtml(p.period || 'Monthly')}</span></div>
+      <div class="plan-price">${p.price ? fmt(p.price) : '<span class="sub">Free / no price</span>'}</div>
+      <div class="plan-bar"><span style="width:${pct}%"></span></div>
+      <div class="sub">${on} of ${FEATURES.length} modules</div>
+      <div class="chips"><span class="sm-chip">📦 ${+l.products || '∞'} products</span><span class="sm-chip">🧑‍💼 ${+l.staff || '∞'} staff</span></div>
+      <div class="plan-actions"><button class="chip" onclick="editPlan(${i})">Edit</button><button class="chip ghost" onclick="deletePlan(${i})">Delete</button></div>
+    </div>`;
+  }).join('')}<button class="plan-tile plan-add" onclick="newPlan()"><span style="font-size:26px">＋</span><b>Add plan</b></button></div>
+  <div class="sm-actions"><button class="btn primary" onclick="savePlansToCloud()">Save all plans</button></div>
+  <p class="sub" style="margin-top:10px">Changing a plan here does not touch shops that already have it. Use "Apply" (bulk) or the switch in a shop's 🛠 window to push a plan's modules and limits.</p>`;
+}
+function planEditorHTML(p){
+  const l = p.limits || {};
+  return `
+  <div class="sm-card"><h3>📦 Plan</h3>
+    <div class="sm-grid">
+      <div class="field"><label>Plan name</label><input id="peName" value="${escapeHtml(p.name)}"></div>
+      <div class="field"><label>Price (৳)</label><input type="number" id="pePrice" min="0" value="${+p.price || 0}"></div>
+      <div class="field"><label>Billing</label><select id="pePeriod"><option${p.period === 'Monthly' ? ' selected' : ''}>Monthly</option><option${p.period === 'Yearly' ? ' selected' : ''}>Yearly</option><option${p.period === 'One-time' ? ' selected' : ''}>One-time</option></select></div>
+      <div class="field"></div>
+      <div class="field"><label>Max products <span class="sub">(0 = unlimited)</span></label><input type="number" id="peLimP" min="0" value="${+l.products || 0}"></div>
+      <div class="field"><label>Max staff <span class="sub">(0 = unlimited)</span></label><input type="number" id="peLimS" min="0" value="${+l.staff || 0}"></div>
+    </div></div>
+  <div class="sm-card"><h3>🧩 Modules in this plan</h3>
+    <div class="chips" style="margin-bottom:12px"><span class="sub">Quick set</span><button class="chip" onclick="planPreset('basic')">Basic</button><button class="chip" onclick="planPreset('standard')">Standard</button><button class="chip" onclick="planPreset('full')">Full</button></div>
+    <div id="peFeatBox">${featureChecklistHTML(p.features, 'pef')}</div></div>
+  <div class="sm-actions"><button class="btn soft" onclick="planEditorCancel()">Back</button><button class="btn primary" onclick="planEditorApply()">Done</button></div>`;
+}
+function planPreset(n){ const o = presetObj(n); document.querySelectorAll('#peFeatBox input[data-pef]').forEach(i => { i.checked = featureValue(o, i.dataset.pef); }); }
+function editPlan(i){ _planEditIdx = i; renderPlansManager(); }
+function planEditorCancel(){ _planEditIdx = null; renderPlansManager(); }
+function planEditorApply(){
+  const name = document.getElementById('peName').value.trim();
+  if(!name){ showAlertDialog('Give the plan a name.', {icon:'⚠️'}); return; }
+  if(_plansDraft.some((p, i) => i !== _planEditIdx && p.name.toLowerCase() === name.toLowerCase())){ showAlertDialog('Another plan already has this name.', {icon:'⚠️'}); return; }
+  const features = {};
+  document.querySelectorAll('#peFeatBox input[data-pef]').forEach(i => { features[i.dataset.pef] = i.checked; });
+  const p = _plansDraft[_planEditIdx];
+  Object.assign(p, {name, price: Math.max(0, +document.getElementById('pePrice').value || 0), period: document.getElementById('pePeriod').value, features,
+    limits: {products: Math.max(0, parseInt(document.getElementById('peLimP').value, 10) || 0), staff: Math.max(0, parseInt(document.getElementById('peLimS').value, 10) || 0)}});
+  _planEditIdx = null; renderPlansManager();
+}
+function newPlan(){ _plansDraft.push({id:uid(), name:'New plan', price:0, period:'Monthly', features:presetObj('standard'), limits:{products:0, staff:0}}); _planEditIdx = _plansDraft.length - 1; renderPlansManager(); }
+async function deletePlan(i){
+  const p = _plansDraft[i];
+  const ok = await showConfirmDialog(`Delete the plan "${p.name}"? Shops that already have it keep working.`, {danger:true, title:'Delete plan'});
+  if(!ok) return;
+  _plansDraft.splice(i, 1); renderPlansManager();
+}
+async function savePlansToCloud(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  if(!_plansDraft.length){ showAlertDialog('Keep at least one plan.', {icon:'⚠️'}); return; }
+  try{
+    await window.Firebase.setAppConfig({plans: _plansDraft});
+    _adminCfg.plans = _plansDraft;
+    populatePlanSelects(); updateAdminSummaryCards(_adminShopsRaw);
+    showToast('✅ Plans saved', 'success');
+    closePlansManager();
+  }catch(e){ console.error(e); showAlertDialog('Could not save: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+
+/* ---- Announcements ---- */
+let _announceTargets = null;
+async function openAnnounceModal(ids){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  _announceTargets = (Array.isArray(ids) && ids.length) ? ids : (_adminSelected.size ? [..._adminSelected] : null);
+  document.getElementById('announceModal').classList.add('show');
+  const n = _announceTargets ? _announceTargets.length : 0;
+  document.getElementById('announceBody').innerHTML = `
+  <div class="sm-card"><h3>✍️ Message</h3>
+    <div class="sm-grid">
+      <div class="field full"><label>Title</label><input id="anTitle" placeholder="e.g. Maintenance tonight"></div>
+      <div class="field full"><label>Message</label><textarea id="anMsg" placeholder="What should the shops know?"></textarea></div>
+    </div></div>
+  <div class="sm-card"><h3>🎯 Style &amp; audience</h3>
+    ${optCards('anLevel', [{v:'info', icon:'ℹ️', t:'Information', d:'Green banner'}, {v:'warning', icon:'⚠️', t:'Warning', d:'Yellow banner'}], 'info')}
+    <div class="sm-grid" style="margin-top:12px">
+      <div class="field"><label>Send to</label><select id="anTarget"><option value="all">All shops</option>${n ? `<option value="shops" selected>The ${n} selected shop(s)</option>` : ''}</select></div>
+      <div class="field"><label>Show for (days)</label><input type="number" id="anDays" min="1" max="90" value="7"></div>
+    </div></div>
+  <div class="sm-actions"><button class="btn primary" onclick="sendAnnouncement()">📢 Send</button></div>
+  <div class="sm-card"><h3>📜 Sent announcements</h3><div id="anList" class="sub">Loading…</div></div>`;
+  loadAnnouncementList();
+}
+function closeAnnounceModal(){ document.getElementById('announceModal').classList.remove('show'); }
+async function loadAnnouncementList(){
+  const box = document.getElementById('anList'); if(!box) return;
+  try{
+    const list = await window.Firebase.listAnnouncements(20);
+    box.innerHTML = list.length ? list.map(a => `<div class="pay-row"><div class="pay-meta" style="flex:1"><b>${escapeHtml(a.title || '')}</b><br><span class="sub">${escapeHtml(a.message || '')} · ${a.target === 'shops' ? (a.shopIds || []).length + ' shop(s)' : 'all shops'} · until ${a.expiresAt ? new Date(a.expiresAt).toLocaleDateString() : '—'}</span></div><button class="icon-x" title="Delete" onclick="removeAnnouncement('${escapeJsAttr(a.id)}')">✕</button></div>`).join('') : 'None yet.';
+  }catch(e){ box.textContent = 'Could not load.'; }
+}
+async function sendAnnouncement(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const title = document.getElementById('anTitle').value.trim(), message = document.getElementById('anMsg').value.trim();
+  if(!title){ showAlertDialog('Write a title.', {icon:'⚠️'}); return; }
+  const target = document.getElementById('anTarget').value;
+  const days = Math.min(90, Math.max(1, parseInt(document.getElementById('anDays').value, 10) || 7));
+  try{
+    await window.Firebase.addAnnouncement({title, message, level: checkedVal('anLevel', 'info'), target: target === 'shops' ? 'shops' : 'all', shopIds: target === 'shops' ? (_announceTargets || []) : [], expiresAt: Date.now() + days * 86400000});
+    await window.Firebase.logAdminAction('Announcement', '-', '-', title);
+    showToast('📢 Announcement sent', 'success');
+    openAnnounceModal(_announceTargets);
+  }catch(e){ console.error(e); showAlertDialog('Could not send: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function removeAnnouncement(id){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  try{ await window.Firebase.deleteAnnouncement(id); loadAnnouncementList(); }catch(e){ showAlertDialog('Could not delete.', {icon:'❌'}); }
+}
+
+/* ---- Rules & maintenance ---- */
+function openRulesModal(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const ex = Object.assign({graceDays:3, action:'warn', remindDays:7, autoBlock:false}, (_adminCfg && _adminCfg.expiry) || {});
+  const mt = (_adminCfg && _adminCfg.maintenance) || {}, df = (_adminCfg && _adminCfg.defaults) || {};
+  const plans = getPlans();
+  document.getElementById('rulesBody').innerHTML = `
+  <div class="sm-card"><h3>⏰ When a plan expires</h3>
+    <div class="sm-grid">
+      <div class="field"><label>Remind the shop <span class="sub">(days before)</span></label><input type="number" id="rlRemind" min="0" value="${+ex.remindDays}"></div>
+      <div class="field"><label>Grace period <span class="sub">(days after)</span></label><input type="number" id="rlGrace" min="0" value="${+ex.graceDays}"></div>
+    </div>
+    <div class="field" style="margin-top:12px"><label>After the grace period</label>
+      ${optCards('rlAction', [
+        {v:'warn', icon:'🔔', t:'Warn only', d:'Red banner, nothing is blocked'},
+        {v:'readonly', icon:'👁', t:'View only', d:'Can look, cannot sell or save'},
+        {v:'block', icon:'⛔', t:'Block', d:'Cannot open the software'}], ex.action)}</div>
+    ${swRow('rlAuto', 'Also set the shop to Blocked automatically', 'Done when you open or refresh this panel', ex.autoBlock)}
+    <div class="field" style="margin-top:12px"><label>Your contact shown to blocked shops</label><input id="rlContact" placeholder="Phone / WhatsApp" value="${escapeHtml((_adminCfg && _adminCfg.supportContact) || '')}"></div>
+  </div>
+  <div class="sm-card"><h3>🆕 New shops</h3>
+    <div class="sm-grid">
+      <div class="field"><label>Default plan</label><select id="rlPlan">${plans.map(p => `<option value="${escapeHtml(p.name)}"${p.name === df.planName ? ' selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>Free trial <span class="sub">(days)</span></label><input type="number" id="rlTrial" min="0" value="${df.trialDays !== undefined ? +df.trialDays : 7}"></div>
+    </div></div>
+  <div class="sm-card"><h3>🔧 Maintenance mode</h3>
+    ${swRow('rlMaint', 'Switch the software off for every shop', 'You keep access', mt.on)}
+    <textarea id="rlMaintMsg" style="margin-top:10px" placeholder="Message shown to shops">${escapeHtml(mt.message || 'The software is being updated. Please try again in a little while.')}</textarea></div>
+  <div class="sm-actions"><button class="btn primary" onclick="saveRulesModal()">Save</button></div>`;
+  document.getElementById('rulesModal').classList.add('show');
+}
+function closeRulesModal(){ document.getElementById('rulesModal').classList.remove('show'); }
+async function saveRulesModal(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const cfg = {
+    expiry: {remindDays: Math.max(0, parseInt(document.getElementById('rlRemind').value, 10) || 0), graceDays: Math.max(0, parseInt(document.getElementById('rlGrace').value, 10) || 0), action: checkedVal('rlAction', 'warn'), autoBlock: document.getElementById('rlAuto').checked},
+    supportContact: document.getElementById('rlContact').value.trim(),
+    defaults: {planName: document.getElementById('rlPlan').value, trialDays: Math.max(0, parseInt(document.getElementById('rlTrial').value, 10) || 0)},
+    maintenance: {on: document.getElementById('rlMaint').checked, message: document.getElementById('rlMaintMsg').value.trim()}
+  };
+  if(cfg.maintenance.on){
+    const ok = await showConfirmDialog('Maintenance mode will stop every shop (except you) from using the software until you switch it off. Continue?', {danger:true, icon:'🔧', title:'Maintenance mode', okLabel:'Switch on'});
+    if(!ok) return;
+  }
+  if(cfg.expiry.autoBlock){
+    const ok = await showConfirmDialog('Auto-block will set every shop whose plan expired beyond the grace period to Blocked. Make sure the expiry dates are right first. Continue?', {danger:true, icon:'🔒', title:'Auto-block', okLabel:'Yes'});
+    if(!ok) return;
+  }
+  try{
+    await window.Firebase.setAppConfig(cfg);
+    _adminCfg = Object.assign({}, _adminCfg, cfg); _adminAutoBlockAt = 0;
+    await window.Firebase.logAdminAction('Rules Updated', '-', '-', `expiry:${cfg.expiry.action} grace:${cfg.expiry.graceDays} maintenance:${cfg.maintenance.on ? 'ON' : 'off'}`);
+    showToast('✅ Saved', 'success'); closeRulesModal();
+  }catch(e){ console.error(e); showAlertDialog('Could not save: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+
+/* ---- New shop ---- */
+function openNewShopModal(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const df = (_adminCfg && _adminCfg.defaults) || {}, plans = getPlans(), trial = (df.trialDays !== undefined ? +df.trialDays : 7);
+  const exp = trial > 0 ? (() => { const d = new Date(); d.setDate(d.getDate() + trial); return toLocalISODate(d); })() : '';
+  document.getElementById('newShopBody').innerHTML = `
+  <div class="sm-card"><h3>🏪 Shop</h3><div class="sm-grid">
+    <div class="field"><label>Shop name</label><input id="nsName" placeholder="e.g. Rahim Store"></div>
+    <div class="field"><label>Owner name</label><input id="nsOwner"></div>
+    <div class="field"><label>Phone</label><input id="nsPhone"></div></div></div>
+  <div class="sm-card"><h3>🔑 Login</h3><div class="sm-grid">
+    <div class="field"><label>Email</label><input type="email" id="nsEmail" placeholder="owner@example.com"></div>
+    <div class="field"><label>Temporary password <span class="sub">(min 6)</span></label><input id="nsPass" value="${Math.random().toString(36).slice(2, 10)}"></div></div></div>
+  <div class="sm-card"><h3>📦 Plan</h3><div class="sm-grid">
+    <div class="field"><label>Plan</label><select id="nsPlan">${plans.map(p => `<option value="${escapeHtml(p.name)}"${p.name === df.planName ? ' selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Expiry date</label><input type="date" id="nsExpiry" value="${exp}"></div>
+    <div class="field"><label>Payment</label><select id="nsPay"><option value="Due">Due</option><option value="Paid">Paid</option></select></div></div></div>
+  <div class="sm-actions"><button class="btn primary" id="nsBtn" onclick="createNewShop()">Create shop</button></div>`;
+  document.getElementById('newShopModal').classList.add('show');
+}
+function closeNewShopModal(){ document.getElementById('newShopModal').classList.remove('show'); }
+async function createNewShop(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const g = id => document.getElementById(id).value.trim();
+  const name = g('nsName'), owner = g('nsOwner'), email = g('nsEmail').toLowerCase(), pass = document.getElementById('nsPass').value, phone = g('nsPhone');
+  if(!name){ showAlertDialog('Enter the shop name.', {icon:'⚠️'}); return; }
+  if(!/^\S+@\S+\.\S+$/.test(email)){ showAlertDialog('Enter a valid email.', {icon:'⚠️'}); return; }
+  if(pass.length < 6){ showAlertDialog('The password needs at least 6 characters.', {icon:'⚠️'}); return; }
+  const plan = planByName(g('nsPlan'));
+  const btn = document.getElementById('nsBtn'); btn.disabled = true;
+  try{
+    const newUid = await window.Firebase.createShopAccount(email, pass);
+    const st = emptyState();
+    st.settings.storeName = name; st.settings.ownerName = owner; st.settings.phone = phone;
+    const fields = {planType: g('nsPlan'), expiryDate: g('nsExpiry'), paymentStatus: g('nsPay') === 'Paid' ? 'Paid' : 'Due', status: 'active'};
+    if(plan){ fields.features = plan.features || null; fields.limits = plan.limits || null; }
+    await window.Firebase.createShopDoc(newUid, email, fields, st);
+    await window.Firebase.setShopNote(newUid, {contactName: owner, phone, note: '', payments: []});
+    await window.Firebase.logAdminAction('Shop Created', newUid, name, email);
+    closeNewShopModal();
+    await showAlertDialog(`Shop created.\n\nEmail: ${email}\nPassword: ${pass}\n\nGive these to the owner and ask them to change the password after the first login.`, {icon:'✅', title:'Shop ready'});
+    refreshAdminPanel();
+  }catch(e){
+    console.error(e);
+    const msg = (e && e.code === 'auth/email-already-in-use') ? 'This email already has a login.' : ((e && (e.message || e.code)) || 'error');
+    showAlertDialog('Could not create the shop: ' + msg, {icon:'❌'});
+  }finally{ btn.disabled = false; }
+}
+
+/* ---- Deleted shops (recycle bin, 30 days) ---- */
+async function openDeletedShops(){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  document.getElementById('deletedShopsModal').classList.add('show');
+  const box = document.getElementById('deletedShopsBody');
+  box.innerHTML = '<p class="sub">Loading…</p>';
+  try{
+    let list = await window.Firebase.listDeletedShops();
+    const old = list.filter(x => Date.now() - x.deletedAt > 30 * 86400000);
+    for(const x of old){ try{ await window.Firebase.purgeDeletedShop(x.id); }catch(e){} }
+    list = list.filter(x => !old.includes(x));
+    box.innerHTML = list.length ? list.map(x => `<div class="sm-card" style="margin-top:8px"><div class="plan-top"><b>${escapeHtml(x.shopName || x.id)}</b><span class="sm-chip warn">${Math.max(0, 30 - Math.floor((Date.now() - x.deletedAt) / 86400000))} days left</span></div><div class="sub" style="margin:4px 0 10px">${escapeHtml(x.ownerEmail)} · deleted ${agoText(x.deletedAt)}</div><div class="chips"><button class="chip" onclick="restoreDeletedShop('${escapeJsAttr(x.id)}')">↩ Restore</button><button class="chip ghost" onclick="purgeDeletedShop('${escapeJsAttr(x.id)}')">Delete for good</button></div></div>`).join('') : '<p class="sub">Nothing here.</p>';
+  }catch(e){ box.innerHTML = '<p class="sub danger">Could not load the list.</p>'; }
+}
+function closeDeletedShops(){ document.getElementById('deletedShopsModal').classList.remove('show'); }
+async function restoreDeletedShop(id){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  try{ await window.Firebase.restoreShop(id); await window.Firebase.logAdminAction('Shop Restored', id, id, ''); showToast('✅ Shop restored', 'success'); openDeletedShops(); refreshAdminPanel(); }
+  catch(e){ console.error(e); showAlertDialog('Could not restore: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'}); }
+}
+async function purgeDeletedShop(id){
+  if(currentUid !== SUPER_ADMIN_UID) return;
+  const ok = await showConfirmDialog('Remove this shop from the recycle bin for good? It cannot be restored afterwards.', {danger:true, title:'Delete for good'});
+  if(!ok) return;
+  try{ await window.Firebase.purgeDeletedShop(id); openDeletedShops(); }catch(e){ showAlertDialog('Could not delete.', {icon:'❌'}); }
 }

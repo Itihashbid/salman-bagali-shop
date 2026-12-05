@@ -85,6 +85,7 @@
  </nav>
 </aside>
 <main>
+<div id="planBanner" class="plan-banner" style="display:none"></div>
 <header class="top"><div><h1 id="pageTitle">WELCOME</h1><p id="currentDateHeader">SB POS SYSTEM · Friday, 28 August 2026</p></div><div class="user"><button class="btn soft bell-btn" id="adminBellBtn" onclick="toggleAdminNotifDrawer()" title="Notifications" style="display:none">🔔<span class="bell-badge" id="adminBellBadge" style="display:none">0</span></button><button class="btn soft" onclick="toggleDarkMode()" title="Dark Mode" style="margin-right:10px">🌙</button><button class="btn soft" onclick="exitImpersonation()" style="display:none; margin-right:10px;" id="adminBackBtn">← Exit Shop View</button><span class="sub" id="loggedInEmail" style="display:none">Admin</span><button class="avatar" id="avatarBtn" onclick="toggleProfileMenu()" style="border:0;cursor:pointer;font:inherit;padding:0">SC</button></div></header>
 
 <section id="dashboard" class="screen active">
@@ -123,7 +124,7 @@
   <div class="panel"><div class="head"><h2>New Sale · POS Billing</h2><span class="pill">Register #01</span></div><div class="toolbar"><input class="search" id="search" oninput="filterProducts()" onkeydown="handleScanEnter(event)" placeholder="🔍 Search product or scan barcode (scan then press Enter)..."><button class="btn soft" id="cameraScanBtn" onclick="openCameraScanner()" title="Scan barcode with camera">📷 Scan</button></div>
    <div class="products" id="productGrid"></div>
   </div>
-  <div class="panel cart"><div class="head"><h2>Current Cart <span id="cartCount" class="cart-count" style="display:none">0</span></h2><button class="link" onclick="cart=[];renderCart()">Clear</button></div><div id="cart"></div><div style="display:flex;gap:8px;margin:10px 0"><button class="btn soft" style="flex:1" onclick="holdCurrentOrder()">📌 Hold Order</button><button class="btn soft" style="flex:1" onclick="openHeldOrdersModal()">📂 Held Orders</button></div><div class="totalbox">
+  <div class="panel cart"><div class="head"><h2>Current Cart <span id="cartCount" class="cart-count" style="display:none">0</span></h2><div style="display:flex;gap:14px;align-items:center"><button class="link" onclick="showLastReceipt()" title="Open the last receipt again (print / WhatsApp)">🧾 Last receipt</button><button class="link" onclick="cart=[];renderCart()">Clear</button></div></div><div id="cart"></div><div style="display:flex;gap:8px;margin:10px 0"><button class="btn soft" style="flex:1" onclick="holdCurrentOrder()">📌 Hold Order</button><button class="btn soft" style="flex:1" onclick="openHeldOrdersModal()">📂 Held Orders</button></div><div class="totalbox">
    <div class="totalrow"><span>Subtotal</span><b id="subtotal">৳0</b></div>
    <div class="field"><label>Discount</label><div class="inline2"><input type="number" id="discountValue" min="0" value="0" oninput="renderCart()"><select id="discountType" onchange="renderCart()"><option value="amount">৳ Flat</option><option value="percent">% Percent</option></select></div></div>
    <div class="totalrow"><span>Discount</span><b id="discountShow" class="danger">− ৳0</b></div>
@@ -135,8 +136,9 @@
    <div class="paygrid" id="quickPayGrid" style="grid-template-columns:repeat(3,1fr)"></div>
    <div class="totalrow"><span>Paid</span><b id="paidShow">৳0</b></div>
    <div class="totalrow"><span>Due</span><b id="dueShow" class="danger">৳0</b></div>
-   <button class="print" onclick="openReceipt()">🧾 PAY & PRINT RECEIPT</button>
-  </div></div>
+  </div>
+  <button class="print" onclick="openReceipt()">🧾 PAY & PRINT RECEIPT</button>
+ </div>
  </div>
 </section>
 
@@ -202,7 +204,15 @@
   <button class="btn soft" onclick="setReportRange('all')">All Time</button>
  </div>
 </div>
-<div class="cards" style="margin-top:15px"><div class="card"><div class="label">Total Sales</div><div class="num" id="statMonthlySales">৳0</div></div><div class="card"><div class="label">Estimated Profit</div><div class="num" id="statEstProfit">৳0</div></div><div class="card"><div class="label">Items Sold</div><div class="num" id="statItemsSold">0</div></div><div class="card"><div class="label">Due Outstanding</div><div class="num danger" id="statDueOutstanding">৳0</div></div></div>
+<div class="cards" style="margin-top:15px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+ <div class="card"><div class="label">Total Sales</div><div class="num" id="statMonthlySales">৳0</div><div class="sub" id="statSalesSub"></div></div>
+ <div class="card"><div class="label">Profit (before expenses)</div><div class="num" id="statEstProfit">৳0</div><div class="sub" id="statProfitSub"></div></div>
+ <div class="card"><div class="label">Expenses</div><div class="num danger" id="statExpenses">৳0</div><div class="sub">Shop running costs only</div></div>
+ <div class="card"><div class="label">Net Profit</div><div class="num" id="statNetProfit">৳0</div><div class="sub">Profit − expenses</div></div>
+ <div class="card"><div class="label">Items Sold</div><div class="num" id="statItemsSold">0</div></div>
+ <div class="card"><div class="label">Due Outstanding</div><div class="num danger" id="statDueOutstanding">৳0</div><div class="sub">All customers, today</div></div>
+</div>
+<p class="sub" id="reportNote" style="margin:10px 4px 0"></p>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>🏆 Best-Selling Products</h2></div><div class="rows" id="bestSellersRows"></div></div>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>Reports</h2><button class="btn soft" onclick="exportSalesCSV()">Export Excel (CSV)</button></div><p class="sub">The CSV export will include the full list of all invoices (unfiltered, complete data) — it can be opened with Excel or Google Sheets.</p></div>
 </section>
@@ -248,6 +258,15 @@
    </div>
   </label>
   <small class="sub">চালু থাকলে রিসিটে "Return Change" দেখাবে</small>
+ </div>
+ <div class="field" style="grid-column:1/-1">
+  <label style="display:flex;align-items:center;gap:12px;cursor:pointer">
+   <span>Print the receipt automatically after Pay</span>
+   <div class="toggle-switch active" id="settingAutoPrintToggle" onclick="toggleAutoPrintSetting()">
+    <div class="thumb"></div>
+   </div>
+  </label>
+  <small class="sub">(অ্যাডমিন চালু করে দিলে এই অপশন আসে) চালু থাকলে "Pay &amp; Print Receipt" চাপলেই সরাসরি প্রিন্ট শুরু হয়, আলাদা রিসিট পেজ খোলে না। শেষ রিসিট আবার দেখতে বা WhatsApp-এ পাঠাতে সেল স্ক্রিনের "🧾 Last receipt" বাটন।</small>
  </div>
  <div class="field" style="grid-column:1/-1">
   <label style="display:flex;align-items:center;gap:12px;cursor:pointer">
@@ -346,7 +365,18 @@
       <div class="admin-stat"><div class="ico-box s1">🏪</div><div><div class="label">Total Shops</div><div class="num" id="adminTotalShops">0</div></div></div>
       <div class="admin-stat"><div class="ico-box s2">👥</div><div><div class="label">Total Staff</div><div class="num" id="adminTotalStaff">0</div></div></div>
       <div class="admin-stat"><div class="ico-box s3">📨</div><div><div class="label">Total Invites</div><div class="num" id="adminTotalInvites">0</div></div></div>
-      <div class="admin-stat"><div class="ico-box s4">🌍</div><div><div class="label">Total Revenue (All Shops)</div><div class="num" id="adminTotalRevenue">৳0</div></div></div>
+      <div class="admin-stat"><div class="ico-box s4">🌍</div><div><div class="label">Total Sales (All Shops)</div><div class="num" id="adminTotalRevenue">৳0</div></div></div>
+      <div class="admin-stat clickable" onclick="adminQuickFilter('expiring7')" title="Show shops expiring in 7 days"><div class="ico-box s3">⏰</div><div><div class="label">Expiring in 7 days</div><div class="num" id="adminExpiring">0</div></div></div>
+      <div class="admin-stat" title="Payments you recorded this month"><div class="ico-box s1">💰</div><div><div class="label">Income this month</div><div class="num" id="adminIncomeMonth">৳0</div></div></div>
+      <div class="admin-stat" title="Plan price of shops expiring in the next 30 days"><div class="ico-box s2">🔁</div><div><div class="label">Expected renewals (30 days)</div><div class="num" id="adminExpected">৳0</div></div></div>
+    </div>
+
+    <div class="admin-tools">
+      <button class="tool-btn" onclick="openPlansManager()"><span class="tool-ico">📦</span>Plans</button>
+      <button class="tool-btn" onclick="openAnnounceModal()"><span class="tool-ico">📢</span>Announce</button>
+      <button class="tool-btn" onclick="openRulesModal()"><span class="tool-ico">📏</span>Rules &amp; Maintenance</button>
+      <button class="tool-btn" onclick="openNewShopModal()"><span class="tool-ico">➕</span>New Shop</button>
+      <button class="tool-btn" onclick="openDeletedShops()"><span class="tool-ico">🗑</span>Deleted Shops</button>
     </div>
 
     <div class="admin-toolbar">
@@ -360,6 +390,14 @@
         <option value="">All Payments</option>
         <option value="Paid">Paid</option>
         <option value="Due">Due</option>
+      </select>
+      <select id="adminSpecialFilter" onchange="onAdminFilterChange()">
+        <option value="">All Shops</option>
+        <option value="expiring7">Expiring in 7 days</option>
+        <option value="expired">Expired</option>
+        <option value="blocked">Blocked</option>
+        <option value="inactive30">Not used for 30 days</option>
+        <option value="bigdata">Data almost full (70%+)</option>
       </select>
       <button class="btn soft admin-btn" id="adminShopsRefreshBtn" onclick="adminRefreshShops(this)"><span class="spin-ico">🔄</span> Refresh</button>
       <button class="btn soft admin-btn" onclick="exportAdminCSV()">📥 Export CSV</button>
@@ -378,11 +416,23 @@
 
     <div class="admin-card">
       <div class="admin-card-head"><h3>🏪 Shops</h3></div>
+      <div class="bulk-bar" id="adminBulkBar" style="display:none">
+        <b id="adminBulkCount">0 selected</b>
+        <span class="sub">Renew:</span>
+        <button class="admin-mini-btn" onclick="bulkRenew(1)">+1 mo</button><button class="admin-mini-btn" onclick="bulkRenew(3)">+3 mo</button><button class="admin-mini-btn" onclick="bulkRenew(6)">+6 mo</button><button class="admin-mini-btn" onclick="bulkRenew(12)">+12 mo</button>
+        <span class="sub">Plan:</span>
+        <select id="bulkPlanSel"></select><button class="admin-mini-btn" onclick="bulkApplyPlan()">Apply</button>
+        <button class="admin-mini-btn" onclick="bulkAnnounce()">📢 Message</button>
+        <button class="admin-mini-btn" onclick="bulkBlock(true)">🔒 Block</button>
+        <button class="admin-mini-btn" onclick="bulkBlock(false)">🔓 Unblock</button>
+        <button class="admin-mini-btn" onclick="adminClearSelection()">Clear</button>
+      </div>
       <div class="tablewrap">
         <table class="table admin-table">
           <thead><tr>
+            <th style="width:30px"><input type="checkbox" id="adminSelectAll" onchange="adminToggleAll(this.checked)"></th>
             <th>Shop Name</th><th>Owner Email</th><th>Status</th><th>Plan</th><th>Expiry Date</th><th>Payment</th>
-            <th>Products</th><th>Sales</th><th>Staff</th><th>Last Updated</th><th style="width:150px">Action</th>
+            <th>Products</th><th>Sales</th><th>Staff</th><th>Data</th><th>Last Active</th><th style="width:150px">Action</th>
           </tr></thead>
           <tbody id="adminShopsTableBody"></tbody>
         </table>
@@ -403,6 +453,52 @@
 </section>
 
 <!-- Admin notification drawer (opened from the bell icon in the header) -->
+<div class="modal" id="featuresModal" style="z-index:60"><div class="receiptWrap" style="width:620px;max-width:95vw;max-height:90vh;overflow-y:auto">
+ <h2 style="margin:0 0 4px;font-size:17px">⚙️ Modules — <span id="featuresShopName"></span></h2>
+ <p class="sub" style="margin:0 0 12px">Switch on only what this shop needs. A module that is off is hidden and cannot be used. Takes effect at once, even while they are logged in.</p>
+ <div class="feat-presets"><span class="sub">Quick set:</span>
+  <button class="btn soft" onclick="applyFeaturePreset('basic')">Basic</button>
+  <button class="btn soft" onclick="applyFeaturePreset('standard')">Standard</button>
+  <button class="btn soft" onclick="applyFeaturePreset('full')">Full</button>
+  <button class="link" onclick="featuresSelectAll(true)">All on</button>
+  <button class="link" onclick="featuresSelectAll(false)">All off</button>
+ </div>
+ <div id="featuresBody"></div>
+ <p class="sub" style="margin:10px 0 0">Always on: Dashboard, New Sale / POS, Products &amp; Stock, Settings.</p>
+ <div class="modalBtns" style="margin-top:14px"><button class="btn soft" onclick="closeShopFeatures()">Cancel</button><button class="btn primary" onclick="saveShopFeatures()">Save</button></div>
+</div></div>
+<div class="modal" id="shopMgrModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 id="smTitle" style="margin:0;font-size:18px"></h2><p class="sub" id="smSub" style="margin:3px 0 0"></p></div><button class="admin-mini-btn" onclick="closeShopManager()">✕</button></div>
+ <div class="sm-chips" id="smChips"></div>
+ <div class="sm-tabs" id="smTabs"></div>
+ <div id="smBody"></div>
+</div></div>
+
+<div class="modal" id="plansModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 style="margin:0;font-size:18px">📦 Plans</h2><p class="sub" style="margin:3px 0 0">Each plan = a price, the modules it includes and its limits. Give a plan to a shop from its 🛠 Manage window.</p></div><button class="admin-mini-btn" onclick="closePlansManager()">✕</button></div>
+ <div id="plansBody"></div>
+</div></div>
+
+<div class="modal" id="announceModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 style="margin:0;font-size:18px">📢 Announcement</h2><p class="sub" style="margin:3px 0 0">A banner shown inside the software of the shops you choose.</p></div><button class="admin-mini-btn" onclick="closeAnnounceModal()">✕</button></div>
+ <div id="announceBody"></div>
+</div></div>
+
+<div class="modal" id="rulesModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 style="margin:0;font-size:18px">📏 Rules &amp; Maintenance</h2><p class="sub" style="margin:3px 0 0">What happens when a plan expires, new-shop defaults and the maintenance switch.</p></div><button class="admin-mini-btn" onclick="closeRulesModal()">✕</button></div>
+ <div id="rulesBody"></div>
+</div></div>
+
+<div class="modal" id="newShopModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 style="margin:0;font-size:18px">➕ New Shop</h2><p class="sub" style="margin:3px 0 0">Creates the shop login and the shop, with the plan and modules already set.</p></div><button class="admin-mini-btn" onclick="closeNewShopModal()">✕</button></div>
+ <div id="newShopBody"></div>
+</div></div>
+
+<div class="modal" id="deletedShopsModal" style="z-index:60"><div class="receiptWrap sm-wrap">
+ <div class="sm-head"><div><h2 style="margin:0;font-size:18px">🗑 Deleted Shops</h2><p class="sub" style="margin:3px 0 0">A deleted shop is kept here for 30 days. Restore it, or remove it for good.</p></div><button class="admin-mini-btn" onclick="closeDeletedShops()">✕</button></div>
+ <div id="deletedShopsBody"></div>
+</div></div>
+
 <div id="adminNotifOverlay" class="notif-overlay" onclick="closeAdminNotifDrawer()"></div>
 <div id="adminNotifDrawer" class="notif-drawer" aria-hidden="true">
   <div class="notif-head">

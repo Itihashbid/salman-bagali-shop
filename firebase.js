@@ -119,6 +119,17 @@ function mergeState(base, local, remote){
 }
 // সেভগুলো একটার পর একটা চলবে — দুটো save একসাথে চললে delta merge ভুল হিসাব করত
 let saveChain = Promise.resolve();
+let lastMeta = { features: null, limits: null, expiryDate: '', planType: '', paymentStatus: '' };
+function metaOf(d){
+  d = d || {};
+  return {
+    features: (d.features && typeof d.features === 'object') ? d.features : null,
+    limits: (d.limits && typeof d.limits === 'object') ? d.limits : null,
+    expiryDate: d.expiryDate || '',
+    planType: d.planType || '',
+    paymentStatus: d.paymentStatus || ''
+  };
+}
 
 window.Firebase = {
   login(email, password){
@@ -151,10 +162,12 @@ window.Firebase = {
     onAuthStateChanged(auth, cb);
   },
   // প্রতি দোকানের ডেটা — shopId অনুযায়ী আলাদা ডকুমেন্ট (মালিকের uid = shopId)
+  getLastMeta(){ return lastMeta; },
   async loadState(shopId){
     const snap = await getDoc(stateDocFor(shopId));
-    if(!snap.exists()){ setBase(null, 0); return null; }
+    if(!snap.exists()){ setBase(null, 0); lastMeta = metaOf(null); return null; }
     const d = snap.data();
+    lastMeta = metaOf(d);
     setBase(d.data, d.updatedAt || 0);
     return d.data || null;
   },
@@ -224,11 +237,16 @@ window.Firebase = {
       return { ok: false, conflict: false, sizeWarning: false, error: e.message };
     }
   },
-  watchState(shopId, cb, onError){
+  watchState(shopId, cb, onError, onMeta){
     if(!shopId) return null;
     return onSnapshot(stateDocFor(shopId), (snap)=>{
       if(!snap.exists()) return;
       const d = snap.data();
+      // modules (features) are set by the Super Admin and do not change updatedAt — so they are checked before the version filters below
+      const meta = metaOf(d);
+      const featuresChanged = JSON.stringify(meta) !== JSON.stringify(lastMeta);
+      lastMeta = meta;
+      if(featuresChanged && onMeta) onMeta(meta);
       const v = d.updatedAt || 0;
       if(d.updatedBy === SESSION_ID) return; // এই সেশনের নিজের লেখা — saveState নিজেই base আপডেট করে
       // নিজের লেখার echo বা পুরনো ভার্সন → উপেক্ষা (নইলে চলমান এডিট মুছে যেতে পারে)
@@ -361,7 +379,10 @@ window.Firebase = {
           // ধাপ ২ এর জন্য নতুন ফিল্ড
           planType: raw.planType || 'Free',
           expiryDate: raw.expiryDate || '',
-          paymentStatus: raw.paymentStatus || 'Paid'
+          paymentStatus: raw.paymentStatus || 'Paid',
+          features: (raw.features && typeof raw.features === 'object') ? raw.features : null,
+          limits: (raw.limits && typeof raw.limits === 'object') ? raw.limits : null,
+          lastLoginAt: raw.lastLoginAt || 0
         });
       }
     });
@@ -382,7 +403,112 @@ window.Firebase = {
   async setShopPlan(shopId, planType, expiryDate, paymentStatus){
     await setDoc(doc(db, "posData", shopId), { planType, expiryDate: expiryDate || '', paymentStatus }, { merge: true });
   },
+
+  /* ===== Super Admin tools: plans/policy config, notices, notes+payments, announcements, shop creation, recycle bin ===== */
+  async getAppConfig(){
+    const s = await getDoc(doc(db, "appConfig", "main"));
+    return s.exists() ? s.data() : {};
+  },
+  async setAppConfig(patch){
+    await setDoc(doc(db, "appConfig", "main"), patch, { merge: true });
+  },
+  // fields only the Super Admin may change on a shop (plan, expiry, payment, modules, limits, status)
+  async setShopAdminFields(shopId, fields){
+    await setDoc(doc(db, "posData", shopId), fields, { merge: true });
+  },
+  // shown to a blocked shop (it cannot read its own data any more, but may read this small notice)
+  async getShopNotice(shopId){
+    try{ const s = await getDoc(doc(db, "shopNotices", shopId)); return s.exists() ? s.data() : null; }
+    catch(e){ return null; }
+  },
+  async setShopNotice(shopId, notice){
+    await setDoc(doc(db, "shopNotices", shopId), Object.assign({ updatedAt: Date.now() }, notice), { merge: true });
+  },
+  // private admin notes + payment history (Super Admin only)
+  async getAllShopNotes(){
+    const snap = await getDocs(collection(db, "adminShopNotes"));
+    const map = {};
+    snap.forEach(d => { map[d.id] = d.data(); });
+    return map;
+  },
+  async setShopNote(shopId, patch){
+    await setDoc(doc(db, "adminShopNotes", shopId), patch, { merge: true });
+  },
+  async listAnnouncements(max){
+    let snap;
+    try{ snap = await getDocs(query(collection(db, "announcements"), orderBy("createdAt", "desc"), limit(max || 20))); }
+    catch(e){ snap = await getDocs(collection(db, "announcements")); }
+    const list = [];
+    snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+    return list.sort((a,b) => (b.createdAt||0) - (a.createdAt||0)).slice(0, max || 20);
+  },
+  async addAnnouncement(a){
+    const id = uid();
+    await setDoc(doc(db, "announcements", id), Object.assign({ createdAt: Date.now() }, a));
+    return id;
+  },
+  async deleteAnnouncement(id){
+    await deleteDoc(doc(db, "announcements", id));
+  },
+  // remembers the last time someone from this shop opened the software
+  async touchLogin(shopId){
+    if(!shopId) return;
+    try{ await setDoc(doc(db, "posData", shopId), { lastLoginAt: Date.now() }, { merge: true }); }catch(e){ console.warn("touchLogin failed", e); }
+  },
+  // Super Admin creates a shop login (secondary app keeps the admin signed in) …
+  async createShopAccount(email, password){
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, normEmail(email), password);
+    const newUid = cred.user.uid;
+    try{ await signOut(secondaryAuth); }catch(e){}
+    return newUid;
+  },
+  // … and its shop document with plan, modules and limits already set
+  async createShopDoc(shopUid, email, fields, stateData){
+    await setDoc(doc(db, "posData", shopUid), Object.assign({
+      data: stateData, ownerUid: shopUid, ownerEmail: normEmail(email), updatedAt: Date.now(), updatedBy: 'admin'
+    }, fields));
+  },
+  // recycle bin: a deleted shop is kept for 30 days in deletedShops (Super Admin only)
+  async softDeleteShop(shopId){
+    const snap = await getDoc(doc(db, "posData", shopId));
+    if(!snap.exists()) throw new Error("Shop not found");
+    const links = [], invites = [];
+    (await getDocs(query(collection(db, "staffLinks"), where("ownerUid", "==", shopId)))).forEach(d => links.push({ id: d.id, data: d.data() }));
+    (await getDocs(query(collection(db, "staffInvites"), where("ownerUid", "==", shopId)))).forEach(d => invites.push({ id: d.id, data: d.data() }));
+    const raw = snap.data();
+    await setDoc(doc(db, "deletedShops", shopId), {
+      deletedAt: Date.now(), ownerEmail: raw.ownerEmail || '', shopName: (raw.data && raw.data.settings && raw.data.settings.storeName) || '',
+      shopDoc: raw, links, invites
+    });
+    await this.deleteShop(shopId);
+  },
+  async listDeletedShops(){
+    const snap = await getDocs(collection(db, "deletedShops"));
+    const list = [];
+    snap.forEach(d => { const x = d.data(); list.push({ id: d.id, deletedAt: x.deletedAt || 0, ownerEmail: x.ownerEmail || '', shopName: x.shopName || '' }); });
+    return list.sort((a,b) => b.deletedAt - a.deletedAt);
+  },
+  async restoreShop(shopId){
+    const snap = await getDoc(doc(db, "deletedShops", shopId));
+    if(!snap.exists()) throw new Error("Not in the recycle bin");
+    const x = snap.data();
+    await setDoc(doc(db, "posData", shopId), x.shopDoc);
+    for(const l of (x.links || [])) await setDoc(doc(db, "staffLinks", l.id), l.data);
+    for(const i of (x.invites || [])) await setDoc(doc(db, "staffInvites", i.id), i.data);
+    await deleteDoc(doc(db, "deletedShops", shopId));
+  },
+  async purgeDeletedShop(shopId){
+    await deleteDoc(doc(db, "deletedShops", shopId));
+  },
+  // replace a shop's data with a backup file (Super Admin)
+  async restoreShopData(shopId, stateData){
+    await setDoc(doc(db, "posData", shopId), { data: stateData, updatedAt: Date.now(), updatedBy: 'admin-restore' }, { merge: true });
+  },
   // ===== শপ ব্লক/আনব্লক করা (Super Admin) =====
+  // Super Admin: which modules/features this shop may use (stored beside planType/status, so shop owners cannot change it)
+  async setShopFeatures(shopId, features){
+    await setDoc(doc(db, "posData", shopId), { features }, { merge: true });
+  },
   async setShopStatus(shopId, status){
     await setDoc(doc(db, "posData", shopId), { status }, { merge: true });
   },
