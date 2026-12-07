@@ -206,6 +206,7 @@
 </div>
 <div class="cards" style="margin-top:15px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
  <div class="card"><div class="label">Total Sales</div><div class="num" id="statMonthlySales">৳0</div><div class="sub" id="statSalesSub"></div></div>
+ <div class="card"><div class="label">Purchase cost of items sold</div><div class="num" id="statCostSold">৳0</div><div class="sub">What you paid for them</div></div>
  <div class="card"><div class="label">Profit (before expenses)</div><div class="num" id="statEstProfit">৳0</div><div class="sub" id="statProfitSub"></div></div>
  <div class="card"><div class="label">Expenses</div><div class="num danger" id="statExpenses">৳0</div><div class="sub">Shop running costs only</div></div>
  <div class="card"><div class="label">Net Profit</div><div class="num" id="statNetProfit">৳0</div><div class="sub">Profit − expenses</div></div>
@@ -213,6 +214,7 @@
  <div class="card"><div class="label">Due Outstanding</div><div class="num danger" id="statDueOutstanding">৳0</div><div class="sub">All customers, today</div></div>
 </div>
 <p class="sub" id="reportNote" style="margin:10px 4px 0"></p>
+<div class="panel" style="margin-top:15px"><div class="head"><h2>💹 Profit by product</h2></div><div class="tablewrap" style="max-height:340px"><table class="table"><thead><tr><th>Product</th><th>Sold</th><th>Sales</th><th>Purchase cost</th><th>Profit</th></tr></thead><tbody id="profitByProductRows"></tbody></table></div><p class="sub" style="margin:8px 0 0">Sales here are after every discount and without VAT, so Profit = Sales − Purchase cost for each row.</p></div>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>🏆 Best-Selling Products</h2></div><div class="rows" id="bestSellersRows"></div></div>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>Reports</h2><button class="btn soft" onclick="exportSalesCSV()">Export Excel (CSV)</button></div><p class="sub">The CSV export will include the full list of all invoices (unfiltered, complete data) — it can be opened with Excel or Google Sheets.</p></div>
 </section>
@@ -343,7 +345,7 @@
    <div class="card"><div class="label">Total Items Sold</div><div class="num" id="histItems">0</div></div>
   </div>
   <div class="toolbar"><input class="search" id="historySearch" oninput="renderSalesHistory(true)" placeholder="🔍 Search invoice, customer, product or date"></div>
-  <div class="tablewrap"><table class="table"><thead><tr><th>Date / Time</th><th>Invoice</th><th>Customer</th><th>Products Sold</th><th>Total</th><th>Paid</th><th>Due</th><th>Payment</th><th></th></tr></thead><tbody id="historyTableBody"></tbody></table></div>
+  <div class="tablewrap"><table class="table"><thead><tr><th>Date / Time</th><th>Invoice</th><th>Customer</th><th>Products Sold</th><th>Total</th><th>Paid</th><th>Due</th><th>Profit</th><th>Payment</th><th></th></tr></thead><tbody id="historyTableBody"></tbody></table></div>
   <div style="text-align:center;margin-top:12px"><button class="btn soft" id="historyMoreBtn" style="display:none" onclick="renderSalesHistory(false)">Load more</button></div>
  </div>
 </section>
@@ -499,6 +501,7 @@
  <div id="deletedShopsBody"></div>
 </div></div>
 
+<div class="modal" id="saleDetailModal" style="z-index:60"><div class="receiptWrap" id="saleDetailBody" style="width:760px;max-width:96vw;max-height:92vh;overflow-y:auto"></div></div>
 <div id="adminNotifOverlay" class="notif-overlay" onclick="closeAdminNotifDrawer()"></div>
 <div id="adminNotifDrawer" class="notif-drawer" aria-hidden="true">
   <div class="notif-head">

@@ -595,22 +595,24 @@ function isOperatingExpense(c){
 }
 function saleNetRevenue(sale){ return r2((+sale.total || 0) - (+sale.vat || 0)); }
 function saleCostOf(sale){
-  let estimated = false;
+  let estimated = false, missing = 0;
   const cost = (sale.items || []).reduce((a, i) => {
     let c;
-    if(i.cost !== undefined && i.cost !== null){ c = +i.cost || 0; }
-    else {     // very old sales saved no cost: estimate from today's purchase price
+    if(i.cost !== undefined && i.cost !== null){
+      c = +i.cost || 0;
+      if(c <= 0 && (+i.price || 0) > 0) missing++;       // sold without a purchase price: the whole price would count as profit
+    } else {   // very old sales saved no cost: estimate from today's purchase price
       estimated = true;
       const p = state.products.find(x => x.id === i.id) || state.products.find(x => x.name === i.name);
       c = p ? (+p.purchase || 0) : i.price * 0.85;
     }
     return a + c * i.qty;
   }, 0);
-  return {cost: r2(cost), estimated};
+  return {cost: r2(cost), estimated, missing};
 }
 function saleProfitOf(sale){
   const c = saleCostOf(sale);
-  return {profit: r2(saleNetRevenue(sale) - c.cost), cost: c.cost, estimated: c.estimated};
+  return {profit: r2(saleNetRevenue(sale) - c.cost), cost: c.cost, estimated: c.estimated, missing: c.missing};
 }
 function expenseInRange(e, from, to){
   const d = new Date(e.date);
@@ -840,6 +842,7 @@ function renderCart(){
       <div class="cl-main">
         <div class="cl-name">${productIconHTML(x,20)} ${escapeHtml(x.name)}</div>
         <div class="cl-sub">${fmt(x.price)} each</div>
+        ${(x.cost||0) <= 0 ? '<div class="cl-sub" style="color:var(--red)">⚠ no purchase price saved — profit will look too high</div>' : ''}
         ${x.discApplied > 0 ? `<div class="cl-sub" style="color:var(--gold)">Auto Discount: -${fmt(x.discApplied)}</div>` : ''}${x.disc > 0 ? `<div class="cl-sub" style="color:var(--red)">Discount: -${fmt(x.disc)}</div>` : ''}
         <div class="item-disc-btn" data-feat="discount" onclick="addDiscountToCart(${i})">${x.disc > 0 ? 'Edit Disc' : '+ Add Disc'}</div>
       </div>
@@ -1029,7 +1032,7 @@ async function openReceipt(){
   setText('rtotal', fmt(t.total));
   const wordsEl = document.getElementById('rwords');
   if(wordsEl){
-    wordsEl.textContent = numberToWords(t.total) + ' Taka Only';
+    wordsEl.textContent = amountInWords(t.total);
     wordsEl.style.display = 'block';
   }
   const breakdownParts = PAYMENT_METHODS.filter(m=>p.amounts[m.key]>0).map(m=>`<div class="rline"><span>Paid (${m.icon} ${m.label})</span><span>${fmt(p.amounts[m.key])}</span></div>`);
@@ -1327,7 +1330,8 @@ function renderProductsTable(){
     const metaBits = [p.category, p.brand, p.unit].filter(Boolean).join(' · ');
     const nameCell = `${productIconHTML(p, 26)} ${escapeHtml(p.name)}${isVariable?` <span class="pill">${p.variations.length} variants</span>`:''}${metaBits?`<div class="sub">${escapeHtml(metaBits)}</div>`:''}`;
     const skuCell = isVariable ? 'Multiple' : escapeHtml(p.sku);
-    const purchaseCell = isVariable ? (fmt(Math.min(...p.variations.map(v=>+v.purchase||0))) + '–' + fmt(Math.max(...p.variations.map(v=>+v.purchase||0)))) : fmt(p.purchase);
+    const noCost = isVariable ? p.variations.some(v=>!(+v.purchase > 0)) : !(+p.purchase > 0);
+    const purchaseCell = (isVariable ? (fmt(Math.min(...p.variations.map(v=>+v.purchase||0))) + '–' + fmt(Math.max(...p.variations.map(v=>+v.purchase||0)))) : fmt(p.purchase)) + (noCost ? ' <span class="pill red" title="No purchase price: profit on this product will look too high">no cost</span>' : '');
     const sellCell = isVariable ? (fmt(Math.min(...p.variations.map(v=>+v.sell||0))) + '–' + fmt(Math.max(...p.variations.map(v=>+v.sell||0)))) : fmt(p.sell);
     return `<tr>
       <td>${nameCell}</td><td>${skuCell}</td><td>${purchaseCell}</td><td>${sellCell}</td><td>${totalStock}</td><td>${statusHtml}</td>
@@ -2248,7 +2252,7 @@ function renderReports(){
   const {from, to} = getReportDateRange();
   const filteredSales = state.sales.filter(s=>saleInRange(s, from, to));
 
-  let totalSales = 0, vatTotal = 0, discountTotal = 0, itemsSold = 0, profit = 0, estimatedItems = 0;
+  let totalSales = 0, vatTotal = 0, discountTotal = 0, itemsSold = 0, profit = 0, estimatedItems = 0, missingCostItems = 0, costTotal = 0;
   filteredSales.forEach(s=>{
     totalSales += (+s.total || 0);
     vatTotal += (+s.vat || 0);
@@ -2256,28 +2260,34 @@ function renderReports(){
     itemsSold += (s.items||[]).reduce((a,i)=>a+i.qty,0);
     const pr = saleProfitOf(s);
     profit += pr.profit;
+    costTotal += pr.cost;
+    missingCostItems += pr.missing;
     if(pr.estimated) estimatedItems++;
   });
-  totalSales = r2(totalSales); vatTotal = r2(vatTotal); discountTotal = r2(discountTotal); profit = r2(profit);
+  totalSales = r2(totalSales); vatTotal = r2(vatTotal); discountTotal = r2(discountTotal); profit = r2(profit); costTotal = r2(costTotal);
   const expenses = r2(state.cash.filter(c=>isOperatingExpense(c) && expenseInRange(c, from, to)).reduce((a,c)=>a+c.amount,0));
   const netProfit = r2(profit - expenses);
   const netRevenue = r2(totalSales - vatTotal);
-  const margin = netRevenue > 0 ? Math.round(profit / netRevenue * 1000) / 10 : 0;
   const dueOutstanding = r2(state.customers.reduce((a,c)=>a+c.due,0));
 
   setText('statMonthlySales', fmt(totalSales));
   setText('statSalesSub', (vatTotal > 0 ? 'incl. VAT ' + fmt(vatTotal) + ' · ' : '') + 'discounts given ' + fmt(discountTotal));
   setText('statEstProfit', fmt(profit));
-  setText('statProfitSub', 'margin ' + margin + '% of sales without VAT');
+  setText('statCostSold', fmt(costTotal));
+  setText('statProfitSub', (vatTotal > 0 ? 'Sales without VAT ' + fmt(netRevenue) + ' − cost ' : 'Sales − cost ') + fmt(costTotal));
   setText('statExpenses', fmt(expenses));
   setText('statNetProfit', fmt(netProfit));
   const np = document.getElementById('statNetProfit'); if(np) np.classList.toggle('danger', netProfit < 0);
   setText('statItemsSold', itemsSold.toLocaleString());
   setText('statDueOutstanding', fmt(dueOutstanding));
   const note = document.getElementById('reportNote');
-  if(note) note.textContent = estimatedItems
-    ? `⚠️ ${estimatedItems} old invoice(s) have no saved purchase price, so their profit is an estimate (using today's purchase price).`
-    : 'Profit = sales without VAT − purchase cost of the items sold. Net profit = profit − expenses. Stock purchases and customer refunds are not counted as expenses.';
+  if(note){
+    const warn = [];
+    if(missingCostItems) warn.push(`⚠️ ${missingCostItems} item(s) were sold with NO purchase price (৳0), so their whole selling price is counted as profit. Fill in the purchase price in Products & Stock (variants: in each variant row) — see the red "no cost" rows below.`);
+    if(estimatedItems) warn.push(`⚠️ ${estimatedItems} old invoice(s) have no saved purchase cost, so their profit is an estimate.`);
+    note.textContent = warn.length ? warn.join('  ') : 'Profit = what customers paid (without VAT, after every discount) − the purchase price of the items sold. Net profit = profit − shop expenses. Stock purchases and customer refunds are not expenses.';
+    note.style.color = warn.length ? 'var(--red)' : '';
+  }
 
   const productAgg = {};
   filteredSales.forEach(s=>{
@@ -2291,6 +2301,26 @@ function renderReports(){
       productAgg[k].revenue += (i.price*i.qty - (i.disc||0)) * factor;
     });
   });
+  // profit of every product sold in this period (discounts and VAT already taken out)
+  const pp = {};
+  filteredSales.forEach(s=>{
+    const net = saleNetRevenue(s), sub = (+s.subtotal || 0), factor = sub > 0 ? net / sub : 1;
+    (s.items||[]).forEach(i=>{
+      const k = i.id || ('name:' + i.name);
+      if(!pp[k]) pp[k] = {name:i.name, qty:0, rev:0, cost:0, missing:false};
+      const hasCost = i.cost !== undefined && i.cost !== null;
+      const unit = hasCost ? (+i.cost || 0) : (()=>{ const p = state.products.find(x=>x.id===i.id) || state.products.find(x=>x.name===i.name); return p ? (+p.purchase||0) : i.price*0.85; })();
+      pp[k].qty += i.qty;
+      pp[k].rev += (i.price*i.qty - (i.disc||0)) * factor;
+      pp[k].cost += unit * i.qty;
+      if(hasCost && unit <= 0 && i.price > 0) pp[k].missing = true;
+    });
+  });
+  const ppBox = document.getElementById('profitByProductRows');
+  if(ppBox){
+    const list = Object.values(pp).sort((a,b)=>(b.rev-b.cost)-(a.rev-a.cost));
+    ppBox.innerHTML = list.length ? list.map(x=>`<tr><td>${escapeHtml(x.name)}${x.missing ? ' <span class="pill red" title="Sold with no purchase price">no cost</span>' : ''}</td><td>${x.qty}</td><td>${fmt(r2(x.rev))}</td><td>${fmt(r2(x.cost))}</td><td class="${x.rev-x.cost<0?'danger':''}"><b>${fmt(r2(x.rev - x.cost))}</b></td></tr>`).join('') : '<tr><td colspan="5" class="sub">No sales in this period</td></tr>';
+  }
   const bestSellers = Object.values(productAgg).sort((a,b)=>b.qty-a.qty).slice(0,8);
   const bsBox = document.getElementById('bestSellersRows');
   if(bsBox){
@@ -4182,6 +4212,11 @@ document.addEventListener('keydown', function(e){
   scanTimer = setTimeout(()=>{ scanBuffer = ''; }, 300);
 });
 /* ===================== NUMBER TO WORDS ===================== */
+function amountInWords(n){
+  n = r2(n);
+  const taka = Math.floor(n + 1e-9), paisa = Math.round((n - taka) * 100);
+  return numberToWords(taka) + ' Taka' + (paisa ? ' and ' + numberToWords(paisa) + ' Paisa' : '') + ' Only';
+}
 function numberToWords(num) {
   if (num === 0) return 'Zero';
   const a = ['','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve','Thirteen','Fourteen','Fifteen','Sixteen','Seventeen','Eighteen','Nineteen'];
@@ -4504,7 +4539,7 @@ function showToast(message, type = 'success') {
 function addDiscountToCart(index) {
   if(!cart[index]) return;
   const currentDisc = cart[index].disc || 0;
-  showPromptDialog(`Enter discount for "${cart[index].name}":`, currentDisc, {
+  showPromptDialog(`Discount in ৳ for ALL ${cart[index].qty} piece(s) of "${cart[index].name}" together (line total ${fmt(r2(cart[index].price*cart[index].qty))}):`, currentDisc, {
     type: 'number', min: 0, max: cart[index].price * cart[index].qty
   }).then(val => {
     if(val !== null) {
@@ -6175,19 +6210,21 @@ function renderSalesHistory(reset){
   const rows = list.slice(0, _histShown).map(x=>{
     const items = (x.items||[]).map(i=>`${escapeHtml(i.name)} ×${i.qty}`).join(', ');
     const paid = (typeof x.paid === 'object' && x.paid) ? Object.values(x.paid).reduce((a,v)=>a+(+v||0),0) : (+x.paid||0);
+    const hp = saleProfitOf(x);
     return `<tr>
       <td>${escapeHtml(x.date||'')}<div class="sub">${escapeHtml(x.time||'')}</div></td>
-      <td><b>${escapeHtml(x.invoice||'')}</b></td>
+      <td><a class="link" onclick="openSaleDetail('${escapeJsAttr(x.invoice||'')}')" title="See the full calculation of this invoice"><b>${escapeHtml(x.invoice||'')}</b> 🔍</a></td>
       <td>${escapeHtml(x.customer||'Walk-in Customer')}</td>
       <td style="max-width:340px;white-space:normal">${items || '-'}</td>
       <td><b>${fmt(x.total||0)}</b></td>
       <td>${fmt(paid)}</td>
       <td class="${(x.due||0)>0?'danger':''}">${fmt(x.due||0)}</td>
+      <td class="${hp.profit < 0 ? 'danger' : ''}">${fmt(hp.profit)}${(hp.missing || hp.estimated) ? ' <span title="' + (hp.missing ? 'An item was sold without a purchase price' : 'Old invoice: cost estimated') + '">⚠️</span>' : ''}</td>
       <td><span class="pill">${escapeHtml(x.payment||'')}</span></td>
       <td>${canDel ? `<button class="link danger" onclick="deleteSaleHistory('${escapeJsAttr(x.invoice)}')">🗑 Delete</button>` : ''}</td>
     </tr>`;
   }).join('');
-  body.innerHTML = rows || '<tr><td colspan="9" class="sub" style="text-align:center;padding:24px 0">No sales history yet.</td></tr>';
+  body.innerHTML = rows || '<tr><td colspan="10" class="sub" style="text-align:center;padding:24px 0">No sales history yet.</td></tr>';
   const more = document.getElementById('historyMoreBtn');
   if(more){
     more.style.display = _histShown < list.length ? '' : 'none';
@@ -7128,3 +7165,40 @@ async function purgeDeletedShop(id){
   if(!ok) return;
   try{ await window.Firebase.purgeDeletedShop(id); openDeletedShops(); }catch(e){ showAlertDialog('Could not delete.', {icon:'❌'}); }
 }
+
+
+/* ================= Invoice details: every number of a sale, step by step ================= */
+function openSaleDetail(invoice){
+  const sale = (state.sales || []).find(x => x.invoice === invoice);
+  if(!sale) return;
+  const cost = saleCostOf(sale);
+  const lines = (sale.items || []).map(i => {
+    const lineTotal = r2(i.price * i.qty - (i.disc || 0));
+    const hasCost = i.cost !== undefined && i.cost !== null;
+    const unitCost = hasCost ? (+i.cost || 0) : (() => { const p = state.products.find(x => x.id === i.id) || state.products.find(x => x.name === i.name); return p ? (+p.purchase || 0) : i.price * 0.85; })();
+    const lineCost = r2(unitCost * i.qty);
+    const flag = !hasCost ? ' <span title="Old invoice — cost estimated">⚠️</span>' : (unitCost <= 0 && i.price > 0 ? ' <span title="No purchase price was saved for this item" style="color:var(--red)">⚠️ no cost</span>' : '');
+    return `<tr><td>${escapeHtml(i.name)}</td><td>${i.qty}</td><td>${fmt(i.price)}</td><td>${(i.disc||0) > 0 ? '− ' + fmt(i.disc) : '—'}</td><td><b>${fmt(lineTotal)}</b></td><td>${fmt(lineCost)}${flag}</td><td class="${lineTotal - lineCost < 0 ? 'danger' : ''}">${fmt(r2(lineTotal - lineCost))}</td></tr>`;
+  }).join('');
+  const salesNoVat = r2((+sale.subtotal || 0) - (+sale.discount || 0));
+  const profit = r2(saleNetRevenue(sale) - cost.cost);
+  const row = (label, val, cls) => `<div class="sd-row ${cls || ''}"><span>${label}</span><b>${val}</b></div>`;
+  document.getElementById('saleDetailBody').innerHTML = `
+    <h2 style="margin:0 0 2px;font-size:17px">🔍 ${escapeHtml(sale.invoice)}</h2>
+    <p class="sub" style="margin:0 0 12px">${escapeHtml(sale.date || '')} ${escapeHtml(sale.time || '')} · ${escapeHtml(sale.customer || 'Walk-in Customer')}</p>
+    <div class="tablewrap" style="max-height:34vh"><table class="table"><thead><tr><th>Item</th><th>Qty</th><th>Sell price</th><th>Discount</th><th>Line total</th><th>Purchase cost</th><th>Line profit</th></tr></thead><tbody>${lines || '<tr><td colspan="7" class="sub">All items of this invoice were returned.</td></tr>'}</tbody></table></div>
+    <div class="sd-box">
+      ${row('Items total (after item discounts)', fmt(sale.subtotal || 0))}
+      ${(sale.discount || 0) > 0 ? row('− Bill discount', '− ' + fmt(sale.discount)) : ''}
+      ${row('= Sales amount (without VAT)', fmt(salesNoVat), 'sd-strong')}
+      ${(sale.vat || 0) > 0 ? row('+ VAT (' + (sale.vatPercent || 0) + '%) — not your income', fmt(sale.vat)) : ''}
+      ${row('Total billed to the customer', fmt(sale.total || 0))}
+      ${row('− Purchase cost of the items', fmt(cost.cost))}
+      ${row('= PROFIT of this invoice', fmt(profit), 'sd-profit' + (profit < 0 ? ' neg' : ''))}
+    </div>
+    ${cost.missing ? `<p class="sd-warn">⚠️ ${cost.missing} item(s) were sold with no purchase price (৳0) — their whole selling price counts as profit. Enter the purchase price in Products &amp; Stock (for variants: in each variant row).</p>` : ''}
+    ${cost.estimated ? '<p class="sd-warn">⚠️ This is an old invoice: its purchase cost was not saved then, so it is estimated from today\'s purchase price.</p>' : ''}
+    <div class="modalBtns" style="margin-top:14px"><button class="btn soft" onclick="closeSaleDetail()">Close</button></div>`;
+  document.getElementById('saleDetailModal').classList.add('show');
+}
+function closeSaleDetail(){ document.getElementById('saleDetailModal').classList.remove('show'); }

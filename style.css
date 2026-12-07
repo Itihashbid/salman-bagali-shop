@@ -981,3 +981,13 @@ body.dark .chip{ background:#22302b; border-color:#2f4a40; }
 @media (max-width:950px){
   #pos > .pos > .panel:first-child > .toolbar, #products > .panel > .toolbar{ position:sticky; top:0; z-index:4; background:var(--card); padding:8px 0; }
 }
+
+
+/* ===== Invoice details window ===== */
+.sd-box{ margin-top:12px; padding:12px 14px; border:1px solid var(--line); border-radius:14px; background:var(--card); }
+.sd-row{ display:flex; justify-content:space-between; gap:12px; padding:6px 0; font-size:13.5px; border-bottom:1px dashed var(--line); }
+.sd-row:last-child{ border-bottom:0; }
+.sd-strong{ font-weight:700; }
+.sd-profit{ font-size:16px; color:var(--green); padding-top:10px; }
+.sd-profit.neg{ color:var(--red); }
+.sd-warn{ margin:10px 0 0; padding:9px 12px; border-radius:10px; background:#fff4d6; color:#7a5a00; font-size:12.5px; line-height:1.45; }
