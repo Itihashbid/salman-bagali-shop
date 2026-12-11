@@ -302,7 +302,8 @@ window.Firebase = {
   // ===== স্টাফ ইনভাইট (মালিক স্টাফের ইমেইল দিয়ে আমন্ত্রণ পাঠায়, স্টাফ প্রথমবার লগইন করলে লিংক হয়ে যায়) =====
   // ===== নতুন স্টাফের জন্য সরাসরি Firebase account তৈরি (Console লাগবে না) =====
   async createStaffAccount(email){
-    const tempPassword = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + 'Aa1!';
+    const _rnd = new Uint32Array(5); crypto.getRandomValues(_rnd);   // cryptographically secure (not Math.random)
+    const tempPassword = Array.from(_rnd, n => n.toString(36)).join('').slice(0, 20) + 'Aa1!';
     const cred = await createUserWithEmailAndPassword(secondaryAuth, normEmail(email), tempPassword);
     const newUid = cred.user.uid;
     try{

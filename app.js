@@ -35,6 +35,85 @@ const SUPER_ADMIN_UID = 'xQn7OHwRa1eKl96IaSROwiv3P8E3';
 
 /* ===================== PREMIUM DIALOG SYSTEM (replaces alert/confirm/prompt) ===================== */
 function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// ===== SECURITY HELPERS =====
+// CSV/Excel formula-injection guard: a text cell that starts with = + - @ (or tab/CR) is shown as plain text, never run as a formula.
+function csvFormulaSafe(v){
+  v = String(v === undefined || v === null ? '' : v);
+  return /^[=+\-@\t\r]/.test(v) ? "'" + v : v;
+}
+function csvCell(v){
+  v = csvFormulaSafe(v);
+  return '"' + v.replace(/"/g, '""') + '"';
+}
+// Cryptographically random temporary password (instead of Math.random)
+function secureTempPassword(){
+  const a = new Uint32Array(4);
+  (window.crypto || window.msCrypto).getRandomValues(a);
+  return Array.from(a, n => n.toString(36)).join('').slice(0, 14) + 'Aa1';
+}
+// A product icon may only be a short plain text/emoji — never markup.
+function sanitizeEmoji(v){
+  v = String(v == null ? '' : v).replace(/[<>&"'`\\]/g, '').trim();
+  return Array.from(v).slice(0, 8).join('') || '📦';
+}
+// Runs on EVERY state load (login, live sync, restore, Super Admin "view shop"). Data written straight to Firestore by a
+// hostile user can then never put markup or non-numbers into fields that are drawn on screen.
+function sanitizeState(s){
+  if(!s || typeof s !== 'object') return;
+  const BAD = {'__proto__':1, 'constructor':1, 'prototype':1};
+  const clean = (o, depth) => {
+    if(!o || typeof o !== 'object' || depth > 12) return;
+    if(Array.isArray(o)){
+      for(let i=0;i<o.length;i++){
+        const v = o[i];
+        if(typeof v === 'string') o[i] = v.replace(/</g,'＜').replace(/>/g,'＞');
+        else clean(v, depth+1);
+      }
+      return;
+    }
+    Object.keys(o).forEach(k=>{
+      if(BAD[k]){ delete o[k]; return; }
+      const v = o[k];
+      if(typeof v === 'string') o[k] = v.replace(/</g,'＜').replace(/>/g,'＞');
+      else clean(v, depth+1);
+    });
+  };
+  clean(s, 0);
+  const num = (o, keys) => { if(!o || typeof o !== 'object') return; keys.forEach(k=>{ if(k in o && !(typeof o[k] === 'number' && isFinite(o[k]))){ const n = parseFloat(o[k]); o[k] = isFinite(n) ? n : 0; } }); };
+  const each = (arr, fn) => { if(Array.isArray(arr)) arr.forEach(x=>{ if(x && typeof x === 'object') fn(x); }); };
+  each(s.products, p=>{
+    num(p, ['purchase','sell','stock','lowStockAlert','autoDiscountValue']);
+    if('emoji' in p) p.emoji = sanitizeEmoji(p.emoji);
+    each(p.variations, v=> num(v, ['purchase','sell','stock']));
+  });
+  each(s.customers, c=> num(c, ['totalPurchase','due','points']));
+  each(s.sales, x=>{
+    num(x, ['subtotal','discount','vat','vatPercent','total','due','paidCash','paidBkash']);
+    each(x.items, it=> num(it, ['price','qty','cost','disc']));
+    num(x, ['pointsUsed','pointsDiscount','pointValue']);
+    if(x.orig && typeof x.orig === 'object'){ num(x.orig, ['subtotal','discount','vat','vatPercent','total']); each(x.orig.items, it=> num(it, ['price','qty','cost','disc'])); }
+    if(x.paid && typeof x.paid === 'object') Object.keys(x.paid).forEach(k=> num(x.paid, [k]));
+  });
+  each(s.ledger, l=> num(l, ['debit','credit','balance']));
+  each(s.cash, c=>{ num(c, ['amount']); if(c.type !== 'in' && c.type !== 'out') c.type = 'out'; });
+  each(s.purchases, x=> num(x, ['items','total','paid','due','unitCost']));
+  each(s.suppliers, x=> num(x, ['due']));
+  each(s.purchaseReturns, x=> num(x, ['qty','amount']));
+  each(s.returns, x=> num(x, ['qty','amount','vat','discount','cost']));
+  each(s.stockAdjustments, x=> num(x, ['qty']));
+  each(s.heldOrders, h=> each(h && h.items, it=> num(it, ['price','qty','cost','disc'])));
+  if(Array.isArray(s.paymentMethods)){
+    s.paymentMethods.forEach(m=>{
+      if(!m || typeof m !== 'object') return;
+      m.key = String(m.key == null ? '' : m.key).replace(/[^A-Za-z0-9_]/g, '').slice(0, 30);
+      m.label = String(m.label == null ? '' : m.label).replace(/[<>"'`&]/g, '').slice(0, 30);
+      m.icon = sanitizeEmoji(m.icon);
+    });
+    s.paymentMethods = s.paymentMethods.filter(m => m && m.key);
+  }
+  ['invoiceCounter','purchaseCounter'].forEach(k=>{ if(k in s && !(typeof s[k] === 'number' && isFinite(s[k]))) s[k] = parseInt(s[k]) || 0; });
+}
+
 // JS string-এর ভেতরে inject করার জন্য নিরাপদ escape (অ্যাট্রিবিউটে HTML-escape ব্যবহার করা ভুল)
 function escapeJsStr(s){
   return String(s == null ? '' : s)
@@ -222,7 +301,7 @@ function syncPaymentMethods(){
 function productIconHTML(p, size){
   // Product images are removed from the system — only a small emoji/category icon is shown.
   size = size || 32;
-  return `<span style="font-size:${Math.round(size*0.62)}px;line-height:1;vertical-align:middle">${(p && p.emoji) || '📦'}</span>`;
+  return `<span style="font-size:${Math.round(size*0.62)}px;line-height:1;vertical-align:middle">${escapeHtml(String((p && p.emoji) || '📦'))}</span>`;
 }
 
 let state = emptyState(); // এখন আর ডেমো ডেটা থাকবে না — real data loads from Firestore after login
@@ -235,6 +314,31 @@ let currentPermissions = null; // null = Admin/full access, or an array of allow
 let isImpersonating = false;
 let originalShopId = null;
 let _sizeAlertShownAt = 0;
+// ===== UNSAVED-DATA PROTECTION =====
+// If a save fails (no internet) the sale / change exists only in this browser tab. We keep a red banner on screen, retry
+// every 15 seconds, and warn before the tab is closed.
+let _unsaved = false, _unsavedTimer = null;
+function markUnsaved(){
+  _unsaved = true;
+  let b = document.getElementById('unsavedBanner');
+  if(!b){
+    b = document.createElement('div');
+    b.id = 'unsavedBanner';
+    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#c0392b;color:#fff;padding:8px 12px;text-align:center;font-weight:700;font-size:13px';
+    b.textContent = '⚠️ ডেটা সার্ভারে সেভ হয়নি — এই ট্যাব বন্ধ করবেন না। ইন্টারনেট এলে নিজে থেকেই আবার চেষ্টা হবে। (Not saved to the server yet — do not close this tab.)';
+    document.body.appendChild(b);
+  }
+  if(!_unsavedTimer) _unsavedTimer = setInterval(()=>{ if(_unsaved && navigator.onLine !== false) save(); }, 15000);
+}
+function markSaved(){
+  _unsaved = false;
+  const b = document.getElementById('unsavedBanner');
+  if(b) b.remove();
+  if(_unsavedTimer){ clearInterval(_unsavedTimer); _unsavedTimer = null; }
+}
+window.addEventListener('beforeunload', e => { if(_unsaved){ e.preventDefault(); e.returnValue = ''; return ''; } });
+window.addEventListener('online', () => { if(_unsaved) save(); });
+
 function save(){
   const skipped = { ok:false, skipped:true };
   if(isRemoteUpdate || !currentShopId) return Promise.resolve(skipped); // avoid re-saving remote data, or saving before login
@@ -246,8 +350,10 @@ function save(){
   return window.Firebase.saveState(currentShopId, () => state).then(res => {
     if(!res.ok){
       showToast('⚠️ ডেটা সেভ হয়নি! ইন্টারনেট চেক করুন।', 'error');
+      markUnsaved();
       return res;
     }
+    markSaved();
     if(res.conflict){
       if(res.merged){
         // merge করা চূড়ান্ত ডেটা এখন থেকে আমাদের state (যাতে অন্য ডিভাইসের পরিবর্তনও এখানে দেখা যায়)
@@ -271,6 +377,10 @@ function save(){
       }
     }
     return res;
+  }).catch(err => {
+    console.error('save failed', err);
+    markUnsaved();
+    return { ok:false, error:err };
   });
 }
 function emptyState(){
@@ -300,8 +410,24 @@ function emptyState(){
   };
 }
 // পুরনো ডেটা (আপডেটের আগের) লোড হলে নতুন ফিল্ডগুলো (heldOrders, stockAdjustments) মিসিং থাকতে পারে — এখানে সেফলি ডিফল্ট বসিয়ে দেওয়া হচ্ছে
+// Dates come from this device's clock. If the clock was moved BACK, new sales would be dated before older ones — warn.
+let _clockWarned = false;
+function checkDeviceClock(){
+  try{
+    if(_clockWarned || !state || !Array.isArray(state.sales) || !state.sales.length) return;
+    let latest = 0;
+    state.sales.forEach(x=>{ const t = new Date(x.date).getTime(); if(isFinite(t) && t > latest) latest = t; });
+    const now = Date.now();
+    if(latest > now + 24*3600*1000){
+      _clockWarned = true;
+      showAlertDialog('এই কম্পিউটার/ফোনের তারিখ আগের বিক্রির তারিখের চেয়ে পিছনে আছে। ভুল তারিখে বিক্রি সেভ হলে রিপোর্ট ও হিসাব ভুল হবে। অনুগ্রহ করে ডিভাইসের তারিখ-সময় ঠিক করুন।\n\n(This device’s date is earlier than your latest sale. Please correct the date and time of this device.)', {icon:'🕒', title:'Wrong Device Date'});
+    }
+  }catch(e){ console.error(e); }
+}
 function hydrateStateDefaults(s){
   if(!s) return;
+  sanitizeState(s);
+  if(reconcileInvoiceDues(s) && !isImpersonating){ setTimeout(()=>{ try{ save(); }catch(e){} }, 1500); }   // save the repaired data once
   if(!Array.isArray(s.heldOrders)) s.heldOrders = [];
   if(!Array.isArray(s.stockAdjustments)) s.stockAdjustments = [];
   if(!Array.isArray(s.expenseCategories) || !s.expenseCategories.length) s.expenseCategories = ['General', 'Market', 'Rent', 'Bills', 'Transport', 'Tea'];
@@ -386,6 +512,8 @@ function resetPOSExtras(){
   if(dv) dv.value = state.settings.defaultDiscount || 0;
   if(dt) dt.value = 'amount';
   if(vp) vp.value = state.settings.vatPercent || 0;
+  const _pu = document.getElementById('posPointsUse'); if(_pu) _pu.value = '';
+  _pointsForCustomer = '';
   _payAuto = true;
   PAYMENT_METHODS.forEach(m=>{
     const el = document.getElementById(m.inputId);
@@ -413,7 +541,7 @@ function renderPaymentMethodsList(){
   box.innerHTML = methods.length ? methods.map(m=>`
     <div class="row">
       <div class="rowleft">
-        <span style="font-size:20px">${m.icon}</span>
+        <span style="font-size:20px">${escapeHtml(m.icon)}</span>
         <div><b>${escapeHtml(m.label)}</b><div class="sub">${escapeHtml(m.key)}${m.builtin ? ' • built-in' : ''}</div></div>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
@@ -591,7 +719,7 @@ function submitFormModal(){
                       to customers (already deducted from sales) are NOT expenses — counting them would count them twice.
    Net profit       = Profit − Expenses. */
 function isOperatingExpense(c){
-  return !!c && c.type === 'out' && c.category !== 'Purchase' && c.category !== 'Return Refund';
+  return !!c && c.type === 'out' && c.category !== 'Purchase' && c.category !== 'Supplier Payment' && c.category !== 'Return Refund';   // paying a supplier is not an expense (the goods are already in the cost of goods)
 }
 function saleNetRevenue(sale){ return r2((+sale.total || 0) - (+sale.vat || 0)); }
 function saleCostOf(sale){
@@ -610,6 +738,23 @@ function saleCostOf(sale){
   }, 0);
   return {cost: r2(cost), estimated, missing};
 }
+// ===== RETURN-DATE ACCOUNTING =====
+// A sale is counted on the day it was made. A return is counted on the day the goods came back (it appears as a deduction
+// in that day's / month's report). To make that possible the FIRST return of a sale keeps a copy of the bill as it was
+// (`sale.orig`), and every return stores its own money details (vat, discount, cost). Returns made before this update
+// (no `v:2`) were already folded into the original bill and stay exactly as they were.
+function saleReportView(s){ return (s && s.orig) ? s.orig : s; }
+function returnsV2(){ return (state.returns || []).filter(r => r && r.v === 2); }
+function salesTotalOnDate(dstr){
+  const gross = state.sales.filter(s => s.date === dstr).reduce((a, s) => a + (+saleReportView(s).total || 0), 0);
+  const ret = returnsV2().filter(r => r.date === dstr).reduce((a, r) => a + (+r.amount || 0), 0);
+  return r2(gross - ret);
+}
+function itemUnitCostOf(i){
+  if(i.cost !== undefined && i.cost !== null) return +i.cost || 0;
+  const p = state.products.find(x => x.id === i.id) || state.products.find(x => x.name === i.name);
+  return p ? (+p.purchase || 0) : (+i.price || 0) * 0.85;
+}
 function saleProfitOf(sale){
   const c = saleCostOf(sale);
   return {profit: r2(saleNetRevenue(sale) - c.cost), cost: c.cost, estimated: c.estimated, missing: c.missing};
@@ -624,7 +769,7 @@ function expenseInRange(e, from, to){
 
 function renderDashboard(){
   const today = todayStr();
-  const todaySales = r2(state.sales.filter(s=>s.date===today).reduce((a,s)=>a+s.total,0));
+  const todaySales = salesTotalOnDate(today);   // today's sales minus goods returned today
   // a credit bill is saved as debit = bill, credit = paid now → the new due is the difference (payments received later are not "new due")
   const todayDueAdded = r2(state.ledger.filter(l=>l.date===today && (l.debit||0) > 0).reduce((a,l)=>a+Math.max(0, (l.debit||0) - (l.credit||0)),0));
   // [ফিক্স #1] আজকের খরচ — শুধু আজকের তারিখের 'out' এন্ট্রি
@@ -697,7 +842,7 @@ function renderSalesOverviewChart(){
     const d = new Date();
     d.setDate(d.getDate()-i);
     const dstr = dateStrFor(d);
-    const total = state.sales.filter(s=>s.date===dstr).reduce((a,s)=>a+s.total,0);
+    const total = Math.max(0, salesTotalOnDate(dstr));
     dayTotals.push({label: d.toLocaleDateString('en-GB',{day:'2-digit',month:'short'}), total});
   }
   const max = Math.max(1, ...dayTotals.map(x=>x.total));
@@ -762,6 +907,7 @@ function addToCart(key){
   if(x){
     if(x.qty>=p.stock){ showAlertDialog('Cannot add more than available stock.', {icon:'📦'}); return; }
     x.qty++;
+    recalcLineDisc(x);
   } else {
     // মূল প্রোডাক্ট থেকে অটো ডিসকাউন্টের মান নেওয়া হচ্ছে
     const basePrice = p.sell;
@@ -804,6 +950,58 @@ function addToCart(key){
 function r2(n){ return Math.round((+n || 0) * 100 + (n < 0 ? -1e-9 : 1e-9)) / 100; }
 // an item discount can never be bigger than the item's own amount (a line must not go negative)
 function lineDisc(x){ return Math.min(Math.max(0, +x.disc || 0), r2(x.price * x.qty)); }
+// A line discount entered as a percent (x.discPct) is converted to taka again whenever the quantity changes,
+// so 10% stays 10% of the whole line. The saved sale still stores only the taka amount (items[].disc).
+function recalcLineDisc(x){
+  const pct = Math.min(100, Math.max(0, +x.discPct || 0));
+  if(pct > 0){
+    x.discPct = pct;
+    x.disc = lineDisc({price:x.price, qty:x.qty, disc: r2(x.price * x.qty * pct / 100)});
+  } else {
+    x.discPct = 0;
+    x.disc = lineDisc(x);
+  }
+}
+// ===== LOYALTY POINTS =====
+// A registered customer earns 1 point per ৳100 of the bill. Points can be used as a discount on a later bill:
+// 1 point = `settings.loyaltyPointValue` taka (default ৳1; 0 switches using points off). Used points are part of the bill's
+// discount (so VAT, returns and reports stay consistent) and are also saved on the sale (pointsUsed / pointsDiscount).
+let _pointsForCustomer = '';
+function loyaltyPointValue(){
+  const v = state && state.settings ? state.settings.loyaltyPointValue : undefined;
+  return (v === undefined || v === null || v === '') ? 1 : Math.max(0, +v || 0);
+}
+function posPointsCustomer(){
+  const el = document.getElementById('posCustomer');
+  const name = el ? el.value : '';
+  if(!name || name === 'Walk-in Customer') return null;
+  return state.customers.find(c => c.name === name) || null;
+}
+function onPosCustomerChanged(){
+  const inp = document.getElementById('posPointsUse'); if(inp) inp.value = '';
+  _pointsForCustomer = '';
+  renderCart();
+}
+function onPointsInput(){
+  const c = posPointsCustomer();
+  _pointsForCustomer = c ? c.name : '';
+  renderCart();
+}
+function useAllPoints(){
+  const c = posPointsCustomer(); if(!c) return;
+  const inp = document.getElementById('posPointsUse'); if(!inp) return;
+  inp.value = Math.floor(+c.points || 0);
+  _pointsForCustomer = c.name;
+  renderCart();
+}
+function updatePointsBox(t){
+  const box = document.getElementById('posPointsBox'); if(!box) return;
+  const c = posPointsCustomer(), pv = loyaltyPointValue();
+  const pts = c ? Math.floor(+c.points || 0) : 0;
+  if(!c || pv <= 0 || pts <= 0){ box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  setText('posPointsInfo', `${c.name}: ${pts} points (worth ${fmt(r2(pts * pv))})` + (t.pointsUsed > 0 ? ` — using ${t.pointsUsed} = −${fmt(t.pointsDiscount)}` : ''));
+}
 function computeTotals(){
   const subtotal = r2(cart.reduce((a,x)=>a + r2(x.price*x.qty - lineDisc(x)), 0));
   const discType = (document.getElementById('discountType')||{}).value || 'amount';
@@ -811,12 +1009,22 @@ function computeTotals(){
   if(discVal<0) discVal = 0;
   let discountAmt = r2(discType==='percent' ? subtotal*discVal/100 : discVal);
   discountAmt = Math.max(0, Math.min(discountAmt, subtotal));
+  const billDiscountAmt = discountAmt;
+  // loyalty points used on this bill (only for the customer they were typed for, never more than he has or than the bill)
+  let pointsUsed = 0, pointsDiscount = 0;
+  const _pc = posPointsCustomer(), _pv = loyaltyPointValue();
+  if(_pc && _pv > 0 && _pointsForCustomer === _pc.name){
+    const wanted = Math.floor(+((document.getElementById('posPointsUse') || {}).value) || 0);
+    pointsUsed = Math.max(0, Math.min(wanted, Math.floor(+_pc.points || 0), Math.floor(r2(subtotal - discountAmt) / _pv)));
+    pointsDiscount = r2(pointsUsed * _pv);
+  }
+  discountAmt = r2(discountAmt + pointsDiscount);
   const afterDiscount = r2(subtotal - discountAmt);
   let vatPercent = featureOn('vat') ? (+((document.getElementById('vatPercent')||{}).value) || 0) : 0;
   if(vatPercent<0) vatPercent = 0;
   const vatAmt = r2(afterDiscount * vatPercent / 100);
   const total = r2(afterDiscount + vatAmt);          // always = subtotal − discount + VAT, to the paisa
-  return {subtotal, discountAmt, vatPercent, vatAmt, total};
+  return {subtotal, discountAmt, billDiscountAmt, pointsUsed, pointsDiscount, vatPercent, vatAmt, total};
 }
 function getPaymentSplit(total){
   const amounts = {};
@@ -843,7 +1051,7 @@ function renderCart(){
         <div class="cl-name">${productIconHTML(x,20)} ${escapeHtml(x.name)}</div>
         <div class="cl-sub">${fmt(x.price)} each</div>
         ${(x.cost||0) <= 0 ? '<div class="cl-sub" style="color:var(--red)">⚠ no purchase price saved — profit will look too high</div>' : ''}
-        ${x.discApplied > 0 ? `<div class="cl-sub" style="color:var(--gold)">Auto Discount: -${fmt(x.discApplied)}</div>` : ''}${x.disc > 0 ? `<div class="cl-sub" style="color:var(--red)">Discount: -${fmt(x.disc)}</div>` : ''}
+        ${x.discApplied > 0 ? `<div class="cl-sub" style="color:var(--gold)">Auto Discount: -${fmt(x.discApplied)}</div>` : ''}${x.disc > 0 ? `<div class="cl-sub" style="color:var(--red)">Discount${x.discPct > 0 ? ' (' + x.discPct + '%)' : ''}: -${fmt(x.disc)}</div>` : ''}
         <div class="item-disc-btn" data-feat="discount" onclick="addDiscountToCart(${i})">${x.disc > 0 ? 'Edit Disc' : '+ Add Disc'}</div>
       </div>
       <div class="qty"><button onclick="changeQty(${i},-1)">−</button><b>${x.qty}</b><button onclick="changeQty(${i},1)">+</button></div>
@@ -858,6 +1066,7 @@ function renderCart(){
   const cc = document.getElementById('cartCount');
   if(cc){ const n = cart.reduce((a,x)=>a+x.qty,0); cc.textContent = n; cc.style.display = n ? '' : 'none'; }
   const t = computeTotals();
+  updatePointsBox(t);
   applyAutoFullPayment(t.total);
   setText('subtotal', fmt(t.subtotal));
   setText('discountShow', '− ' + fmt(t.discountAmt));
@@ -886,7 +1095,7 @@ function changeQty(i,d){
   const p = findSellable(cart[i].id);
   if(d>0 && p && cart[i].qty>=p.stock){ showAlertDialog('Cannot add more than available stock.', {icon:'📦'}); return; }
   cart[i].qty += d;
-  if(cart[i].qty<=0) cart.splice(i,1); else { cart[i].disc = lineDisc(cart[i]); _cartFlashKey = cart[i].id; }
+  if(cart[i].qty<=0) cart.splice(i,1); else { recalcLineDisc(cart[i]); _cartFlashKey = cart[i].id; }
   renderCart();
 }
 function filterProducts(){
@@ -974,6 +1183,7 @@ async function openReceipt(){
     subtotal: t.subtotal, discount: t.discountAmt, vatPercent: t.vatPercent, vat: t.vatAmt,
     total: t.total, paid: {...recorded}, paidCash: recorded.cash||0, paidBkash: recorded.bkash||0, due: p.due, payment: paymentLabel
   };
+  if(t.pointsUsed > 0){ saleRecord.pointsUsed = t.pointsUsed; saleRecord.pointsDiscount = t.pointsDiscount; saleRecord.pointValue = loyaltyPointValue(); }
   state.sales.push(saleRecord);
 
   if(customer !== 'Walk-in Customer'){
@@ -992,6 +1202,17 @@ async function openReceipt(){
       state.cash.push({time: nowTime(), date: todayStr(), desc:'Sale '+invoice+' ('+m.label+')', type:'in', amount:recorded[m.key]});
     }
   });
+  // ===== Loyalty points: 1 point per ৳100 of the bill, for registered customers; points used on this bill are taken off first =====
+  // (done BEFORE save(), so the points are saved together with the sale)
+  let _pointsBalance = null;
+  ensureCustomerPoints();
+  if(customer !== 'Walk-in Customer'){
+    const custForPoints = state.customers.find(c=>c.name===customer);
+    if(custForPoints){
+      custForPoints.points = Math.max(0, (+custForPoints.points || 0) - (t.pointsUsed || 0)) + Math.floor(t.total / 100);
+      _pointsBalance = custForPoints.points;
+    }
+  }
   save();
   logRegularAction('Sale Completed', `Invoice: ${invoice}, Total: ${fmt(t.total)}`);
 
@@ -999,6 +1220,8 @@ async function openReceipt(){
   const metaEl = document.getElementById('receiptMeta');
   if(metaEl){
     let metaHtml = `Invoice: ${invoice}<br>Date: ${todayStr()} ${nowTime()}<br>Customer: ${escapeHtml(customer)}`;
+    if(t.pointsUsed > 0) metaHtml += `<br>Points used: ${t.pointsUsed} (−${fmt(t.pointsDiscount)})`;
+    if(_pointsBalance !== null && customer !== 'Walk-in Customer') metaHtml += `<br>Points balance: ${_pointsBalance}`;
     if(state.settings.storeCode) metaHtml += `<br>Store: ${escapeHtml(state.settings.storeCode)}`;
     if(state.settings.storeEmail) metaHtml += `<br>Email: ${escapeHtml(state.settings.storeEmail)}`;
     if(state.settings.website) metaHtml += `<br>Web: ${escapeHtml(state.settings.website)}`;
@@ -1035,7 +1258,7 @@ async function openReceipt(){
     wordsEl.textContent = amountInWords(t.total);
     wordsEl.style.display = 'block';
   }
-  const breakdownParts = PAYMENT_METHODS.filter(m=>p.amounts[m.key]>0).map(m=>`<div class="rline"><span>Paid (${m.icon} ${m.label})</span><span>${fmt(p.amounts[m.key])}</span></div>`);
+  const breakdownParts = PAYMENT_METHODS.filter(m=>p.amounts[m.key]>0).map(m=>`<div class="rline"><span>Paid (${escapeHtml(m.icon)} ${escapeHtml(m.label)})</span><span>${fmt(p.amounts[m.key])}</span></div>`);
   if(!breakdownParts.length) breakdownParts.push(`<div class="rline"><span>Paid</span><span>${fmt(0)}</span></div>`);
   document.getElementById('rpaidBreakdown').innerHTML = breakdownParts.join('');
   setText('rdue', fmt(p.due));
@@ -1053,13 +1276,6 @@ async function openReceipt(){
   // Auto-print (a module: OFF until the Super Admin switches it on for the shop): no receipt page — the print window opens right after the sale; "🧾 Last receipt" reopens it
   const autoPrint = featureOn('autoPrint') && state.settings.autoPrintReceipt !== false;
   if(!autoPrint) document.getElementById('receiptModal').classList.add('show');
-
-  // ===== Loyalty points: 1 point per ৳100 spent, for registered customers =====
-  ensureCustomerPoints();
-  if(customer !== 'Walk-in Customer'){
-    const custForPoints = state.customers.find(c=>c.name===customer);
-    if(custForPoints) custForPoints.points = (custForPoints.points || 0) + Math.floor(t.total / 100);
-  }
 
   // ===== Save this sale for the WhatsApp receipt button =====
   _lastSaleData = {
@@ -1289,6 +1505,16 @@ function findSellableBySku(code){
   return hit;
 }
 // রিটার্ন: পণ্য পাওয়া গেলে true, না পেলে false (ডিলিট হওয়া পণ্য চেনার জন্য)
+// Stock can never go below 0, but when a sale needs more than the recorded stock (e.g. two devices sold the last piece)
+// the missing amount is no longer hidden: it is written to the Stock Adjustment log and the user is warned.
+function logStockShortfall(name, missingQty){
+  try{
+    if(!Array.isArray(state.stockAdjustments)) state.stockAdjustments = [];
+    state.stockAdjustments.push({ id: uid(), date: todayStr(), time: nowTime(), product: name, qty: 0,
+      reason: 'WARNING: stock was ' + missingQty + ' pcs short — recorded stock was lower than the quantity processed. Please recount.' });
+    showToast('⚠️ ' + name + ': recorded stock was ' + missingQty + ' short. Please recount this product.', 'warning');
+  }catch(e){ console.error(e); }
+}
 function adjustStock(key, delta){
   if(!key) return false;
   const idx = key.indexOf('::');
@@ -1299,9 +1525,13 @@ function adjustStock(key, delta){
   if(variationId){
     const v = (p.variations||[]).find(x=>x.id===variationId);
     if(!v) return false;
-    v.stock = Math.max(0, (+v.stock||0) + delta);
+    const raw = (+v.stock||0) + delta;
+    v.stock = Math.max(0, raw);
+    if(raw < 0) logStockShortfall(p.name + (v.value ? ' (' + v.value + ')' : ''), -raw);
   } else {
-    p.stock = Math.max(0, (+p.stock||0) + delta);
+    const raw = (+p.stock||0) + delta;
+    p.stock = Math.max(0, raw);
+    if(raw < 0) logStockShortfall(p.name, -raw);
   }
   return true;
 }
@@ -1619,6 +1849,25 @@ function closeProductFormModal(savedProductId, productType){
     populatePurchaseFormModal(restore);
   }
 }
+function stockSnapshotOf(p){
+  const out = {};
+  if(!p) return out;
+  if(p.productType === 'variable' && Array.isArray(p.variations) && p.variations.length){
+    p.variations.forEach(v=>{ out[p.id + '::' + v.id] = {label: p.name + (v.value ? ' (' + v.value + ')' : ''), stock: +v.stock || 0}; });
+  } else {
+    out[p.id] = {label: p.name, stock: +p.stock || 0};
+  }
+  return out;
+}
+function logStockChanges(before, after, reason){
+  if(!Array.isArray(state.stockAdjustments)) state.stockAdjustments = [];
+  new Set([...Object.keys(before), ...Object.keys(after)]).forEach(k=>{
+    const b = before[k] ? before[k].stock : 0, a = after[k] ? after[k].stock : 0;
+    if(r2(a - b) !== 0){
+      state.stockAdjustments.push({ id: uid(), date: todayStr(), time: nowTime(), product: (after[k] || before[k]).label, qty: r2(a - b), reason });
+    }
+  });
+}
 async function saveProductForm(){
   if(!_editingProductId && checkLimit('products', state.products.length)) return;
   const name = document.getElementById('pf_name').value.trim();
@@ -1663,7 +1912,9 @@ async function saveProductForm(){
   let newId;
   if(_editingProductId){
     const p = state.products.find(x=>x.id===_editingProductId);
+    const _stockBefore = stockSnapshotOf(p);
     Object.assign(p, payload);
+    logStockChanges(_stockBefore, stockSnapshotOf(p), 'Edited in product form');
     delete p.image; // product images are no longer supported
     newId = p.id;
   } else {
@@ -1700,7 +1951,7 @@ function renderCustomersTable(){
   const body = document.getElementById('customersTableBody');
   if(!body) return;
   body.innerHTML = state.customers.map(c=>`<tr>
-    <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.mobile)}</td><td>${escapeHtml(c.address||'-')}</td><td>${fmt(c.totalPurchase)}</td><td class="danger">${fmt(c.due)}</td><td>${escapeHtml(c.lastPurchase)}</td>
+    <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.mobile)}</td><td>${escapeHtml(c.address||'-')}</td><td>${fmt(c.totalPurchase)}</td><td class="danger">${fmt(c.due)}</td><td>${escapeHtml(c.lastPurchase)}</td><td>${Math.floor(+c.points || 0)}</td>
     <td style="white-space:nowrap"><button class="link" onclick="openEditCustomer('${c.id}')">Edit</button> <button class="link danger" onclick="deleteCustomer('${c.id}')">Delete</button></td>
   </tr>`).join('');
 }
@@ -1710,8 +1961,12 @@ function openAddCustomer(){
     {id:'mobile', label:'Phone Number', value:''},
     {id:'address', label:'Customer Address', value:''},
   ], (v)=>{
-    if(!v.name.trim()){ showAlertDialog('Please enter the name.'); return false; }
-    state.customers.push({id:uid(), name:v.name, mobile:v.mobile||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-'});
+    const nm = v.name.trim();
+    if(!nm){ showAlertDialog('Please enter the name.'); return false; }
+    if(nm.toLowerCase() === 'walk-in customer' || state.customers.some(x=>String(x.name).trim().toLowerCase() === nm.toLowerCase())){
+      showAlertDialog('A customer with this name already exists. Customers are tracked by name, so please use a different name (for example add the area or phone).', {icon:'⚠️', title:'Duplicate Name'}); return false;
+    }
+    state.customers.push({id:uid(), name:nm, mobile:v.mobile||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-', points:0});
     save(); renderCustomersTable(); renderPOSCustomers(); renderDashboard();
   });
 }
@@ -1740,8 +1995,19 @@ function openEditCustomer(id){
     {id:'mobile', label:'Phone Number', value:c.mobile==='-'?'':c.mobile},
     {id:'address', label:'Customer Address', value:c.address||''},
   ], (v)=>{
-    if(!v.name.trim()){ showAlertDialog('Please enter the name.'); return false; }
-    c.name = v.name; c.mobile = v.mobile||'-'; c.address = v.address||'';
+    const nm = v.name.trim();
+    if(!nm){ showAlertDialog('Please enter the name.'); return false; }
+    if(nm.toLowerCase() === 'walk-in customer' || state.customers.some(x=>x.id !== c.id && String(x.name).trim().toLowerCase() === nm.toLowerCase())){
+      showAlertDialog('Another customer already has this name. Please use a different name.', {icon:'⚠️', title:'Duplicate Name'}); return false;
+    }
+    const oldName = c.name;
+    c.name = nm; c.mobile = v.mobile||'-'; c.address = v.address||'';
+    // customers are linked to sales / ledger / held orders by NAME, so a rename must follow everywhere or the history is lost
+    if(oldName !== nm){
+      (state.sales||[]).forEach(x=>{ if(x.customer === oldName) x.customer = nm; });
+      (state.ledger||[]).forEach(x=>{ if(x.customer === oldName) x.customer = nm; });
+      (state.heldOrders||[]).forEach(x=>{ if(x && x.customer === oldName) x.customer = nm; });
+    }
     save(); renderCustomersTable(); renderPOSCustomers(); renderDashboard();
   });
 }
@@ -1765,6 +2031,36 @@ function renderLedgerTable(){
   setText('totalOutstanding', fmt(total));
   setText('outstandingCount', 'Across ' + state.customers.filter(c=>c.due>0).length + ' customers');
 }
+// A collected payment is now applied to the customer's oldest unpaid invoices first, so every invoice's `due` always shows
+// what is still unpaid (before, sale.due stayed at the original amount forever).
+function allocateDueToInvoices(customerName, amount){
+  let left = r2(amount);
+  (state.sales||[]).forEach(x=>{
+    if(left <= 0 || !x || x.customer !== customerName) return;
+    const d = +x.due || 0;
+    if(d <= 0) return;
+    const take = Math.min(d, left);
+    x.due = r2(d - take);
+    left = r2(left - take);
+  });
+  return left;
+}
+// One-time repair of old data: payments received earlier were never applied to invoices. If a customer's invoices still
+// show more due than the customer owes, the difference was already paid — apply it to the oldest invoices.
+function reconcileInvoiceDues(s){
+  if(!s || s._dueAllocV1 || !Array.isArray(s.sales) || !Array.isArray(s.customers)) return false;
+  s._dueAllocV1 = true;
+  let changed = false;
+  s.customers.forEach(c=>{
+    if(!c || !c.name) return;
+    const mine = s.sales.filter(x=>x && x.customer === c.name && (+x.due||0) > 0);
+    if(!mine.length) return;
+    let excess = r2(mine.reduce((a,x)=>a+(+x.due||0), 0) - (+c.due||0));
+    if(excess <= 0.004) return;
+    mine.forEach(x=>{ if(excess <= 0) return; const take = Math.min(+x.due, excess); x.due = r2(x.due - take); excess = r2(excess - take); changed = true; });
+  });
+  return changed;
+}
 function openReceivePayment(){
   const dueCustomers = state.customers.filter(c=>c.due>0);
   if(!dueCustomers.length){ showAlertDialog('No customer currently has any due.', {icon:'👥'}); return; }
@@ -1782,6 +2078,7 @@ function openReceivePayment(){
       return false;
     }
     cust.due = r2(Math.max(0, cust.due - amt));
+    allocateDueToInvoices(cust.name, amt);
     state.ledger.push({date: todayStr(), customer: cust.name, invoice:'Payment', debit:0, credit:amt, balance:cust.due});
     state.cash.push({time: nowTime(), date: todayStr(), desc:'Due Collection · '+cust.name, type:'in', amount:amt});
     save(); renderLedgerTable(); renderCustomersTable(); renderCashTable(); renderDashboard();
@@ -1790,6 +2087,23 @@ function openReceivePayment(){
 }
 
 /* ===================== CASH FLOW ===================== */
+// The Cash Flow screen always read an "Opening Cash" entry, but nothing could create it (so it was always ৳0).
+// Only the shop owner can set it; setting it again replaces the old opening entry.
+function openSetOpeningCash(){
+  if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
+  if(currentRole !== 'Admin'){ showAlertDialog('Only the shop owner can set the opening cash.', {icon:'🚫'}); return; }
+  const cur = state.cash.filter(c=>c.desc==='Opening Cash').reduce((a,c)=>a+(+c.amount||0),0);
+  openFormModal('Set Opening Cash', [
+    {id:'amount', label:'Opening cash balance (৳) — money already in the drawer / accounts when you start using this software', type:'number', value:cur}
+  ], (v)=>{
+    const amt = r2(parseFloat(v.amount));
+    if(!isFinite(amt) || amt < 0){ showAlertDialog('Please enter 0 or a positive amount.'); return false; }
+    state.cash = state.cash.filter(c=>c.desc !== 'Opening Cash');
+    if(amt > 0) state.cash.push({id: uid(), time: nowTime(), date: todayStr(), desc:'Opening Cash', type:'in', amount: amt});
+    logRegularAction('Opening Cash Set', 'Amount: ' + amt);
+    save(); renderCashTable(); renderDashboard();
+  });
+}
 function renderCashTable(){
   const body = document.getElementById('cashTableBody');
   if(!body) return;
@@ -1801,7 +2115,7 @@ function renderCashTable(){
   setText('statCashOut', fmt(cashOut));
   setText('statClosingCash', fmt(opening+cashIn-cashOut));
   body.innerHTML = state.cash.slice().reverse().map(c=>`<tr>
-    <td>${escapeHtml(c.time)}</td><td>${escapeHtml(c.desc)}</td><td>${c.type==='in'?'Cash In':(c.category==='Purchase'?'Purchase':(c.category==='Return Refund'?'Refund':'Expense'))}</td><td class="${c.type==='out'?'danger':''}">${c.type==='in'?'+':'−'}${fmt(c.amount)}</td>
+    <td>${escapeHtml(c.time)}</td><td>${escapeHtml(c.desc)}</td><td>${c.type==='in'?(c.category==='Purchase Return'?'Supplier Refund':'Cash In'):(c.category==='Purchase'?'Purchase':(c.category==='Supplier Payment'?'Supplier Payment':(c.category==='Return Refund'?'Refund':'Expense')))}</td><td class="${c.type==='out'?'danger':''}">${c.type==='in'?'+':'−'}${fmt(c.amount)}</td>
   </tr>`).join('');
 }
 /* ===================== SUPPLIERS ===================== */
@@ -1809,10 +2123,14 @@ function renderSuppliersTable(){
   const body = document.getElementById('suppliersTableBody');
   if(!body) return;
   ensureMetaLists();
+  const totalDue = r2(state.suppliers.reduce((a,x)=>a+(+x.due||0), 0));
+  const tdEl = document.getElementById('suppliersTotalDue');
+  if(tdEl) tdEl.textContent = totalDue > 0 ? '— total payable ' + fmt(totalDue) : '';
   body.innerHTML = state.suppliers.length ? state.suppliers.map(s=>`<tr>
     <td>${escapeHtml(s.name)}</td><td>${escapeHtml(s.phone||'-')}</td><td>${escapeHtml(s.address||'-')}</td>
-    <td style="white-space:nowrap"><button class="link" onclick="openEditSupplier('${s.id}')">Edit</button> <button class="link danger" onclick="deleteSupplier('${s.id}')">Delete</button></td>
-  </tr>`).join('') : `<tr><td colspan="4" class="sub" style="text-align:center;padding:16px 0">No suppliers added yet. Click "+ Add Supplier" to add one.</td></tr>`;
+    <td class="${(+s.due||0) > 0 ? 'danger' : ''}">${fmt(+s.due||0)}</td>
+    <td style="white-space:nowrap">${(+s.due||0) > 0 ? `<button class="link" onclick="openPaySupplier('${escapeJsAttr(s.id)}')">💸 Pay</button> ` : ''}<button class="link" onclick="openEditSupplier('${escapeJsAttr(s.id)}')">Edit</button> <button class="link danger" onclick="deleteSupplier('${escapeJsAttr(s.id)}')">Delete</button></td>
+  </tr>`).join('') : `<tr><td colspan="5" class="sub" style="text-align:center;padding:16px 0">No suppliers added yet. Click "+ Add Supplier" to add one.</td></tr>`;
 }
 function supplierOptionsHTML(){
   ensureMetaLists();
@@ -1855,15 +2173,96 @@ function openEditSupplier(id){
     {id:'address', label:'Supplier Address', value:s.address||''},
   ], (v)=>{
     if(!v.name.trim()){ showAlertDialog('Please enter the supplier name.'); return false; }
-    s.name = v.name; s.phone = v.phone||''; s.address = v.address||'';
-    save(); renderSuppliersTable(); renderPurchasesTable();
+    const nm = v.name.trim();
+    const oldName = s.name;
+    s.name = nm; s.phone = v.phone||''; s.address = v.address||'';
+    if(oldName !== nm){   // purchases and purchase returns keep the supplier name as text, so follow the rename
+      state.purchases.forEach(x=>{ if(x.supplierId === s.id) x.supplier = nm; });
+      state.purchaseReturns.forEach(x=>{ if(x.supplier === oldName) x.supplier = nm; });
+    }
+    save(); renderSuppliersTable(); renderPurchasesTable(); renderPurchaseReturnsTable();
   });
 }
 async function deleteSupplier(id){
+  const sup = state.suppliers.find(x=>x.id===id);
+  if(sup && (+sup.due||0) > 0){
+    showAlertDialog(`You still owe ${fmt(sup.due)} to this supplier. Pay the due first (💸 Pay), then delete.`, {icon:'⚠️', title:'Supplier Has Due'});
+    return;
+  }
   const ok = await showConfirmDialog('Delete this supplier?', {danger:true, title:'Delete Supplier'});
   if(!ok) return;
   state.suppliers = state.suppliers.filter(x=>x.id!==id);
   save(); renderSuppliersTable();
+}
+
+// ===== PURCHASE COST (costing) =====
+// 'average' = the product's cost becomes the weighted average of the stock you already had and the new purchase
+//             (e.g. 10 pcs @60 + 10 pcs @80  ->  20 pcs @70). Profit stays correct when supplier prices change.
+// 'last'    = the product's cost simply becomes the price of the latest purchase.
+// To switch, change the word below.
+let COSTING_METHOD = 'average';
+function nextPurchaseCost(stockBefore, oldCost, qty, unitCost){
+  stockBefore = Math.max(0, +stockBefore || 0); oldCost = +oldCost || 0;
+  if(COSTING_METHOD === 'last' || stockBefore <= 0 || qty <= 0) return r2(unitCost);
+  return r2((stockBefore * oldCost + qty * unitCost) / (stockBefore + qty));
+}
+function setProductCostByKey(key, newCost){
+  const idx = key.indexOf('::');
+  const prod = state.products.find(x=>x.id === (idx === -1 ? key : key.slice(0, idx)));
+  if(!prod) return;
+  if(idx !== -1){ const v = (prod.variations||[]).find(x=>x.id === key.slice(idx + 2)); if(v) v.purchase = newCost; }
+  else prod.purchase = newCost;
+}
+function puProductChanged(){
+  const sel = document.getElementById('pu_product'), cost = document.getElementById('pu_cost');
+  if(!sel || !cost) return;
+  const p = findSellable(sel.value);
+  cost.value = p ? r2(p.purchase) : '';
+  puUpdateTotalHint();
+}
+function puUpdateTotalHint(){
+  const el = document.getElementById('pu_totalHint'); if(!el) return;
+  const q = +document.getElementById('pu_qty').value || 0;
+  const c = parseFloat(document.getElementById('pu_cost').value);
+  el.textContent = (q > 0 && isFinite(c)) ? 'Purchase total: ' + fmt(r2(q * c)) : '';
+}
+
+// Money paid to a supplier is applied to that supplier's oldest unpaid purchases first.
+function allocateSupplierPayment(supplierId, amount){
+  let left = r2(amount);
+  state.purchases.forEach(p=>{
+    if(left <= 0 || !p || p.supplierId !== supplierId) return;
+    const d = +p.due || 0;
+    if(d <= 0) return;
+    const take = Math.min(d, left);
+    p.due = r2(d - take); p.paid = r2((+p.paid||0) + take);
+    left = r2(left - take);
+    if(p.due <= 0 && p.items > 0 && p.status !== 'Returned') p.status = 'Received';
+  });
+}
+function openPaySupplier(id){
+  if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
+  const sup = state.suppliers.find(x=>x.id===id);
+  if(!sup) return;
+  const due = r2(+sup.due||0);
+  if(due <= 0){ showAlertDialog('Nothing is due to this supplier.', {icon:'ℹ️'}); return; }
+  openFormModal(`Pay Supplier: ${sup.name} (due ${fmt(due)})`, [
+    {id:'amount', label:'Amount to pay (৳)', type:'number', value: due},
+    {id:'method', label:'Paid from', type:'select', value: PAYMENT_METHODS[0] ? PAYMENT_METHODS[0].key : '', options: PAYMENT_METHODS.map(m=>({value:m.key, label:m.label}))}
+  ], (v)=>{
+    const amt = r2(parseFloat(v.amount));
+    const cur = state.suppliers.find(x=>x.id===id);
+    if(!cur) return true;
+    if(!isFinite(amt) || amt <= 0){ showAlertDialog('Please enter an amount greater than 0.'); return false; }
+    if(amt > r2(+cur.due||0)){ showAlertDialog(`You owe only ${fmt(cur.due)} to this supplier.`); return false; }
+    const pm = PAYMENT_METHODS.find(m=>m.key===v.method) || PAYMENT_METHODS[0];
+    cur.due = r2(Math.max(0, (+cur.due||0) - amt));
+    allocateSupplierPayment(cur.id, amt);
+    state.cash.push({id: uid(), time: nowTime(), date: todayStr(), category:'Supplier Payment',
+      desc:'Supplier Payment · ' + cur.name + ' (' + (pm ? pm.label : 'Cash') + ')', type:'out', amount: amt});
+    logRegularAction('Supplier Payment', cur.name + ' — ' + amt);
+    save(); renderSuppliersTable(); renderPurchasesTable(); renderCashTable(); renderDashboard();
+  });
 }
 
 let _pendingPurchaseRestore = null;
@@ -1877,12 +2276,13 @@ function populatePurchaseFormModal(preserve){
     ? items.map(p=>`<option value="${p.key}">${escapeHtml(p.variationValue?`${p.name} (${p.variationValue})`:p.name)}</option>`).join('')
     : `<option value="">-- No products yet, click ＋ to add one --</option>`;
   const paySel = document.getElementById('pu_paymentMethod');
-  paySel.innerHTML = PAYMENT_METHODS.map(m=>`<option value="${m.key}">${m.icon} ${m.label}</option>`).join('');
+  paySel.innerHTML = PAYMENT_METHODS.map(m=>`<option value="${escapeHtml(m.key)}">${escapeHtml(m.icon)} ${escapeHtml(m.label)}</option>`).join('');
   // [ফিক্স #11] খালি রাখলে সেভের সময় atomic counter থেকে অটো নম্বর (P-0001...) বসবে
   const puInv = document.getElementById('pu_invoice');
   puInv.value = '';
   puInv.placeholder = 'Auto (P-0001, P-0002 ...) — খালি রাখুন বা নিজের নম্বর লিখুন';
   document.getElementById('pu_qty').value = 1;
+  const _puPaid = document.getElementById('pu_paid'); if(_puPaid) _puPaid.value = '';
   if(preserve){
     if(preserve.supplier) supplierSel.value = preserve.supplier;
     if(preserve.invoice) document.getElementById('pu_invoice').value = preserve.invoice;
@@ -1890,6 +2290,7 @@ function populatePurchaseFormModal(preserve){
     if(preserve.paymentMethod) paySel.value = preserve.paymentMethod;
     if(preserve.selectProductKey) productSel.value = preserve.selectProductKey;
   }
+  puProductChanged();
 }
 function openNewPurchase(){
   populatePurchaseFormModal();
@@ -1922,7 +2323,17 @@ async function savePurchaseForm(){
   if(qty<=0){ showAlertDialog('Please enter a valid quantity.'); return; }
   const supplier = supplierId ? state.suppliers.find(s=>s.id===supplierId) : null;
   const paymentMethod = PAYMENT_METHODS.find(m=>m.key===paymentKey) || PAYMENT_METHODS[0];
-  const total = r2(qty * p.purchase);
+  const costRaw = (document.getElementById('pu_cost') ? document.getElementById('pu_cost').value : '').toString().trim();
+  const unitCost = costRaw === '' ? r2(p.purchase) : r2(parseFloat(costRaw));
+  if(!isFinite(unitCost) || unitCost < 0){ showAlertDialog('Please enter a valid unit cost (0 or more).'); return; }
+  const total = r2(qty * unitCost);
+  // Paid now: empty = paid in full (same as before). Less than total = the rest is owed to the supplier.
+  const paidRaw = (document.getElementById('pu_paid') ? document.getElementById('pu_paid').value : '').toString().trim();
+  const paidNow = paidRaw === '' ? total : r2(parseFloat(paidRaw));
+  if(!isFinite(paidNow) || paidNow < 0){ showAlertDialog('Please enter a valid "Paid now" amount (0 or more).'); return; }
+  if(paidNow > total){ showAlertDialog(`"Paid now" (${fmt(paidNow)}) cannot be more than the purchase total (${fmt(total)}).`); return; }
+  const dueNow = r2(total - paidNow);
+  if(dueNow > 0 && !supplier){ showAlertDialog('To buy on credit (pay less than the total) please select the supplier, so the due can be tracked.', {icon:'⚠️'}); return; }
   _savingPurchase = true; // সেভ শেষ না হওয়া পর্যন্ত লক — ডাবল-ক্লিকে ডাবল Purchase ঠেকাতে
   try{
     if(invoice){
@@ -1942,15 +2353,19 @@ async function savePurchaseForm(){
         return;
       }
     }
+    // new product cost (weighted average by default) — computed from the stock BEFORE this purchase is added
+    setProductCostByKey(p.key, nextPurchaseCost(p.stock, p.purchase, qty, unitCost));
     adjustStock(p.key, qty);
     const productName = p.variationValue ? `${p.name} (${p.variationValue})` : p.name;
     state.purchases.push({
       id:uid(), date: todayStr(), supplier: supplier ? supplier.name : 'No Supplier', supplierId: supplier ? supplier.id : '',
-      invoice, productId:p.key, productName, items:qty, total, status:'Received', paymentMethod: paymentMethod.key
+      invoice, productId:p.key, productName, items:qty, unitCost, total, paid: paidNow, due: dueNow,
+      status: dueNow > 0 ? (paidNow > 0 ? 'Partial' : 'Due') : 'Received', paymentMethod: paymentMethod.key
     });
+    if(dueNow > 0 && supplier) supplier.due = r2((+supplier.due||0) + dueNow);
     // [ফিক্স #7] date + category যোগ — এখন Expense Ledger-এ দেখা যাবে
-    state.cash.push({time: nowTime(), date: todayStr(), category: 'Purchase', desc:'Purchase '+invoice+' ('+paymentMethod.label+')', type:'out', amount: total});
-    renderPurchasesTable(); renderProductsTable(); renderPOSGrid(); renderDashboard(); renderCashTable();
+    if(paidNow > 0) state.cash.push({time: nowTime(), date: todayStr(), category: 'Purchase', desc:'Purchase '+invoice+' ('+paymentMethod.label+')', type:'out', amount: paidNow});
+    renderSuppliersTable(); renderPurchasesTable(); renderProductsTable(); renderPOSGrid(); renderDashboard(); renderCashTable();
     closePurchaseFormModal();
 
     // [ফিক্স #2.4] সেভের ফলাফল দেখা — ফেল হলে একবার নিজে থেকে আবার চেষ্টা, তারপরও ফেল হলে স্পষ্ট সতর্কতা
@@ -1971,9 +2386,9 @@ function renderPurchasesTable(){
   if(!body) return;
   body.innerHTML = state.purchases.slice().reverse().map(p=>{
     const pm = PAYMENT_METHODS.find(m=>m.key===p.paymentMethod);
-    const paymentLabel = pm ? `${pm.icon} ${pm.label}` : '-';
+    const paymentLabel = pm ? `${escapeHtml(pm.icon)} ${escapeHtml(pm.label)}` : '-';
     return `<tr>
-    <td>${escapeHtml(p.date)}</td><td>${escapeHtml(p.supplier)}</td><td>${escapeHtml(p.invoice)}</td><td>${p.items}</td><td>${fmt(p.total)}</td><td>${paymentLabel}</td><td><span class="pill">${escapeHtml(p.status)}</span></td>
+    <td>${escapeHtml(p.date)}</td><td>${escapeHtml(p.supplier)}</td><td>${escapeHtml(p.invoice)}</td><td>${p.items}</td><td>${fmt(p.total)}</td><td>${fmt(p.paid !== undefined ? p.paid : p.total)}</td><td class="${(+p.due||0) > 0 ? 'danger' : ''}">${fmt(+p.due||0)}</td><td>${paymentLabel}</td><td><span class="pill">${escapeHtml(p.status)}</span></td>
     <td>${p.id && p.items>0 ? `<button class="link danger" onclick="processPurchaseReturn('${p.id}')">↩ Return</button>` : '—'}</td>
   </tr>`;
   }).join('');
@@ -1997,15 +2412,33 @@ async function processPurchaseReturn(id){
   const qty = Math.min(maxQty, Math.max(0, parseInt(qtyStr)||0));
   if(qty<=0) return;
   const unitPrice = pur.items ? pur.total/pur.items : (product ? product.purchase : 0);
-  const amount = Math.round(qty*unitPrice);
+  // exact amount (paisa kept); a full return gives back exactly what is left of the purchase, so no rounding residue stays behind
+  const amount = (qty === pur.items) ? r2(pur.total) : r2(qty*unitPrice);
+  const pm = PAYMENT_METHODS.find(x=>x.key===pur.paymentMethod);
+  const pmLabel = pm ? pm.label : (pur.paymentMethod || 'Cash');
+  // If you still owe the supplier for this purchase, the returned goods first reduce that debt; only the rest can be refunded in cash.
+  const dueCut = r2(Math.min(+pur.due || 0, amount));
+  const cashBack = r2(amount - dueCut);
+  const refundNow = cashBack > 0 ? await showConfirmDialog(
+    `Return ${qty} pcs to the supplier — value ${fmt(amount)}.` + (dueCut > 0 ? `\n${fmt(dueCut)} of it reduces what you still owe this supplier.` : '') + `\n\nDid the supplier give back ${fmt(cashBack)} now (${pmLabel})? Choose "No" if it is a credit note / will be settled later — then no cash entry is made.`,
+    {icon:'💰', title:'Supplier Refund', okLabel:'Yes, money received', cancelLabel:'No, not now'}) : false;
+  if(dueCut > 0){
+    pur.due = r2(Math.max(0, (+pur.due||0) - dueCut));
+    const sup = state.suppliers.find(x=>x.id === pur.supplierId);
+    if(sup) sup.due = r2(Math.max(0, (+sup.due||0) - dueCut));
+    if(pur.due <= 0 && pur.items - qty > 0) pur.status = 'Received';   // nothing is owed on what is left of this purchase any more
+  }
   if(product) adjustStock(pur.productId, -qty);
-  state.purchaseReturns.push({date: todayStr(), purchaseInvoice:pur.invoice, supplier:pur.supplier, product:pur.productName, qty, amount});
+  state.purchaseReturns.push({date: todayStr(), purchaseInvoice:pur.invoice, supplier:pur.supplier, product:pur.productName, qty, amount, refunded: !!refundNow});
   pur.items -= qty;
-  pur.total -= amount;
+  pur.total = r2(Math.max(0, pur.total - amount));
   if(pur.items<=0) pur.status = 'Returned';
+  if(refundNow){
+    state.cash.push({time: nowTime(), date: todayStr(), category:'Purchase Return', desc:'Purchase Return ' + pur.invoice + ' (' + pmLabel + ')', type:'in', amount: cashBack});
+  }
   save();
-  renderPurchasesTable(); renderPurchaseReturnsTable(); renderProductsTable(); renderPOSGrid(); renderDashboard();
-  showAlertDialog('Purchase return completed. Stock has been adjusted.', {icon:'✅'});
+  renderSuppliersTable(); renderPurchasesTable(); renderPurchaseReturnsTable(); renderProductsTable(); renderPOSGrid(); renderDashboard(); renderCashTable();
+  showAlertDialog('Purchase return completed. Stock has been adjusted.' + (refundNow ? ' The refund (' + fmt(cashBack) + ') was added to the cash book.' : '') + (dueCut > 0 ? ' Supplier due reduced by ' + fmt(dueCut) + '.' : ''), {icon:'✅'});
 }
 
 /* ===================== SALES RETURN ===================== */
@@ -2115,12 +2548,21 @@ async function processReturn(invoice, itemIndex){
   const paidReduction = Math.max(0, r2(totalReduction - dueReduction));   // নগদে ফেরতযোগ্য
 
   // রিটার্ন রেকর্ড — amount এখন "গ্রাহক যা পাবে" (ডিসকাউন্ট ও VAT সমন্বিত)
+  if(!sale.orig){
+    sale.orig = { subtotal: sale.subtotal || 0, discount: sale.discount || 0, vat: sale.vat || 0, vatPercent: sale.vatPercent || 0,
+                  total: sale.total || 0, items: (sale.items || []).map(i => Object.assign({}, i)) };
+  }
   state.returns.push({
+    id: uid(), v: 2,
     date: todayStr(),
     invoice,
     product: item.name,
+    itemId: item.id || '',
     qty,
-    amount: totalReduction
+    amount: totalReduction,
+    vat: vatReduction,
+    discount: r2(discountReduction + lineDiscShare),
+    cost: r2(itemUnitCostOf(item) * qty)
   });
 
   // কাস্টমারের totalPurchase ও due কমানো (প্রোপোরশনাল)
@@ -2128,6 +2570,18 @@ async function processReturn(invoice, itemIndex){
     const cust = state.customers.find(c=>c.name===sale.customer);
     if(cust){
       cust.totalPurchase = r2(Math.max(0, (cust.totalPurchase||0) - totalReduction));
+      const _ptsBack = Math.max(0, Math.floor(origTotal/100) - Math.floor(Math.max(0, origTotal - totalReduction)/100));
+      cust.points = Math.max(0, (+cust.points||0) - _ptsBack);
+      // points the customer used on this bill come back in proportion to what is returned (the refund is smaller by the same amount)
+      const _usedPts = +sale.pointsUsed || 0;
+      if(_usedPts > 0){
+        const _giveBack = isFinalReturn ? _usedPts : Math.min(_usedPts, Math.floor(_usedPts * fraction));
+        if(_giveBack > 0){
+          cust.points = (+cust.points||0) + _giveBack;
+          sale.pointsUsed = _usedPts - _giveBack;
+          sale.pointsDiscount = r2(Math.max(0, (+sale.pointsDiscount||0) - _giveBack * (+sale.pointValue||1)));
+        }
+      }
       if(dueReduction > 0){
         cust.due = r2(Math.max(0, (cust.due||0) - dueReduction));
         state.ledger.push({
@@ -2254,16 +2708,26 @@ function renderReports(){
 
   let totalSales = 0, vatTotal = 0, discountTotal = 0, itemsSold = 0, profit = 0, estimatedItems = 0, missingCostItems = 0, costTotal = 0;
   filteredSales.forEach(s=>{
-    totalSales += (+s.total || 0);
-    vatTotal += (+s.vat || 0);
-    discountTotal += (+s.discount || 0) + (s.items||[]).reduce((a,i)=>a+(+i.disc||0),0);
-    itemsSold += (s.items||[]).reduce((a,i)=>a+i.qty,0);
-    const pr = saleProfitOf(s);
+    const v = saleReportView(s);   // the bill as it was when sold (later returns are deducted on their own date below)
+    totalSales += (+v.total || 0);
+    vatTotal += (+v.vat || 0);
+    discountTotal += (+v.discount || 0) + (v.items||[]).reduce((a,i)=>a+(+i.disc||0),0);
+    itemsSold += (v.items||[]).reduce((a,i)=>a+i.qty,0);
+    const pr = saleProfitOf(v);
     profit += pr.profit;
     costTotal += pr.cost;
     missingCostItems += pr.missing;
     if(pr.estimated) estimatedItems++;
   });
+  // goods returned DURING this period are deducted here, whenever the original sale was made
+  const retsInRange = returnsV2().filter(r => expenseInRange(r, from, to));
+  let returnsTotal = 0;
+  retsInRange.forEach(r=>{
+    const amt = +r.amount || 0, vt = +r.vat || 0, ct = +r.cost || 0;
+    returnsTotal += amt; totalSales -= amt; vatTotal -= vt; discountTotal -= (+r.discount || 0);
+    itemsSold -= (+r.qty || 0); costTotal -= ct; profit -= (amt - vt - ct);
+  });
+  returnsTotal = r2(returnsTotal);
   totalSales = r2(totalSales); vatTotal = r2(vatTotal); discountTotal = r2(discountTotal); profit = r2(profit); costTotal = r2(costTotal);
   const expenses = r2(state.cash.filter(c=>isOperatingExpense(c) && expenseInRange(c, from, to)).reduce((a,c)=>a+c.amount,0));
   const netProfit = r2(profit - expenses);
@@ -2271,7 +2735,7 @@ function renderReports(){
   const dueOutstanding = r2(state.customers.reduce((a,c)=>a+c.due,0));
 
   setText('statMonthlySales', fmt(totalSales));
-  setText('statSalesSub', (vatTotal > 0 ? 'incl. VAT ' + fmt(vatTotal) + ' · ' : '') + 'discounts given ' + fmt(discountTotal));
+  setText('statSalesSub', (vatTotal > 0 ? 'incl. VAT ' + fmt(vatTotal) + ' · ' : '') + 'discounts given ' + fmt(discountTotal) + (returnsTotal > 0 ? ' · returns −' + fmt(returnsTotal) : ''));
   setText('statEstProfit', fmt(profit));
   setText('statCostSold', fmt(costTotal));
   setText('statProfitSub', (vatTotal > 0 ? 'Sales without VAT ' + fmt(netRevenue) + ' − cost ' : 'Sales − cost ') + fmt(costTotal));
@@ -2292,9 +2756,10 @@ function renderReports(){
   const productAgg = {};
   filteredSales.forEach(s=>{
     // the bill's own discount and VAT are shared out over its lines, so the best-seller revenue adds up to the real sales
-    const net = saleNetRevenue(s), sub = (+s.subtotal || 0);
+    const v = saleReportView(s);
+    const net = saleNetRevenue(v), sub = (+v.subtotal || 0);
     const factor = sub > 0 ? net / sub : 1;
-    (s.items||[]).forEach(i=>{
+    (v.items||[]).forEach(i=>{
       const k = i.id || ('name:' + i.name);
       if(!productAgg[k]) productAgg[k] = {name:i.name, qty:0, revenue:0};
       productAgg[k].qty += i.qty;
@@ -2304,8 +2769,9 @@ function renderReports(){
   // profit of every product sold in this period (discounts and VAT already taken out)
   const pp = {};
   filteredSales.forEach(s=>{
-    const net = saleNetRevenue(s), sub = (+s.subtotal || 0), factor = sub > 0 ? net / sub : 1;
-    (s.items||[]).forEach(i=>{
+    const v = saleReportView(s);
+    const net = saleNetRevenue(v), sub = (+v.subtotal || 0), factor = sub > 0 ? net / sub : 1;
+    (v.items||[]).forEach(i=>{
       const k = i.id || ('name:' + i.name);
       if(!pp[k]) pp[k] = {name:i.name, qty:0, rev:0, cost:0, missing:false};
       const hasCost = i.cost !== undefined && i.cost !== null;
@@ -2315,6 +2781,14 @@ function renderReports(){
       pp[k].cost += unit * i.qty;
       if(hasCost && unit <= 0 && i.price > 0) pp[k].missing = true;
     });
+  });
+  // returns made in this period reduce the product figures too
+  retsInRange.forEach(r=>{
+    const k = r.itemId || ('name:' + r.product), rev = (+r.amount || 0) - (+r.vat || 0);
+    if(!productAgg[k]) productAgg[k] = {name:r.product, qty:0, revenue:0};
+    productAgg[k].qty -= (+r.qty || 0); productAgg[k].revenue -= rev;
+    if(!pp[k]) pp[k] = {name:r.product, qty:0, rev:0, cost:0, missing:false};
+    pp[k].qty -= (+r.qty || 0); pp[k].rev -= rev; pp[k].cost -= (+r.cost || 0);
   });
   const ppBox = document.getElementById('profitByProductRows');
   if(ppBox){
@@ -2329,7 +2803,7 @@ function renderReports(){
 }
 function exportSalesCSV(){
   if(!state.sales.length){ showAlertDialog('No sales data available to export.'); return; }
-  const cell = v => { v = String(v === undefined || v === null ? '' : v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const cell = v => { v = csvFormulaSafe(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
   const methodCols = PAYMENT_METHODS.map(m=>cell(m.label)).join(',');
   let csv = `Invoice,Date,Time,Customer,Subtotal,Discount,VAT%,VAT Amount,${methodCols},Payment,Due,Total,Cost,Profit\n`;
   state.sales.forEach(s=>{
@@ -2348,7 +2822,7 @@ function exportSalesCSV(){
 /* ===================== SETTINGS ===================== */
 function fillSettingsForm(){
   const s = state.settings;
-  const map = {settingStoreName:'storeName', settingPhone:'phone', settingAddress:'address', settingReceiptSize:'receiptSize', settingReceiptFontSize:'receiptFontSize', settingVatPercent:'vatPercent', settingOwnerName:'ownerName', settingFooterNote:'footerNote', settingStoreCode:'storeCode', settingStoreEmail:'storeEmail', settingWebsite:'website', settingTaxId:'taxId', settingInvoicePrefix:'invoicePrefix', settingDefaultDiscount:'defaultDiscount', settingTermsConditions:'termsConditions'};
+  const map = {settingStoreName:'storeName', settingPhone:'phone', settingAddress:'address', settingReceiptSize:'receiptSize', settingReceiptFontSize:'receiptFontSize', settingVatPercent:'vatPercent', settingLoyaltyPointValue:'loyaltyPointValue', settingOwnerName:'ownerName', settingFooterNote:'footerNote', settingStoreCode:'storeCode', settingStoreEmail:'storeEmail', settingWebsite:'website', settingTaxId:'taxId', settingInvoicePrefix:'invoicePrefix', settingDefaultDiscount:'defaultDiscount', settingTermsConditions:'termsConditions'};
   Object.keys(map).forEach(id=>{
     const el = document.getElementById(id);
     if(el) el.value = s[map[id]] !== undefined ? s[map[id]] : (id==='settingVatPercent' || id==='settingDefaultDiscount' ? 0 : '');
@@ -2453,6 +2927,8 @@ function saveSettings(){
   state.settings.receiptSize = document.getElementById('settingReceiptSize').value;
   state.settings.receiptFontSize = clampReceiptFont(document.getElementById('settingReceiptFontSize').value);
   state.settings.vatPercent = +document.getElementById('settingVatPercent').value || 0;
+  { const _lp = (document.getElementById('settingLoyaltyPointValue') || {}).value;
+    state.settings.loyaltyPointValue = (_lp === undefined || _lp === '') ? 1 : Math.max(0, parseFloat(_lp) || 0); }
   state.settings.ownerName = document.getElementById('settingOwnerName').value;
   state.settings.footerNote = document.getElementById('settingFooterNote').value;
   state.settings.storeCode = document.getElementById('settingStoreCode').value;
@@ -2873,41 +3349,6 @@ function refreshAdminPanel(){
   _adminShopsRaw = null;
   return renderAdminPanel({rethrow:true, shopsOnly:true});
 }
-// [ফিক্স #4.2] Plan / Expiry / Payment edit
-function openEditPlan(shopId){
-  if(currentUid !== SUPER_ADMIN_UID) return;
-  const s = _adminShopsCache.find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
-  if(!s){ showAlertDialog('Shop data not found — please refresh.'); return; }
-  document.getElementById('planShopId').value = shopId;
-  document.getElementById('planShopName').textContent = ((s.data && s.data.settings && s.data.settings.storeName) || shopId) + ' · ' + (s.ownerEmail || '');
-  document.getElementById('planType').value = s.planType === 'Premium' ? 'Premium' : 'Free';
-  document.getElementById('planExpiry').value = s.expiryDate || '';
-  document.getElementById('planPayment').value = s.paymentStatus === 'Due' ? 'Due' : 'Paid';
-  document.getElementById('planModal').classList.add('show');
-}
-function closePlanModal(){
-  document.getElementById('planModal').classList.remove('show');
-}
-async function savePlanModal(){
-  if(currentUid !== SUPER_ADMIN_UID){ showAlertDialog('Unauthorized action.'); return; }
-  const shopId = document.getElementById('planShopId').value;
-  const planType = document.getElementById('planType').value === 'Premium' ? 'Premium' : 'Free';
-  const expiryDate = document.getElementById('planExpiry').value || '';
-  const paymentStatus = document.getElementById('planPayment').value === 'Due' ? 'Due' : 'Paid';
-  if(!shopId) return;
-  const s = _adminShopsCache.find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
-  const shopName = (s && s.data && s.data.settings && s.data.settings.storeName) || shopId;
-  try{
-    await window.Firebase.setShopPlan(shopId, planType, expiryDate, paymentStatus);
-    await window.Firebase.logAdminAction('Plan Updated', shopId, shopName, planType + ' · ' + (expiryDate || 'No Expiry') + ' · ' + paymentStatus);
-    closePlanModal();
-    showToast('Plan updated successfully.', 'success');
-    refreshAdminPanel();
-  }catch(e){
-    console.error(e);
-    showAlertDialog('Failed to update plan. Please try again.');
-  }
-}
 
 function viewShopByAdmin(shopId){
   const s = _adminShopsCache.find(x=>x.id===shopId);
@@ -3025,7 +3466,7 @@ async function exportAdminCSV(){
       const staffCount = s.staffCount || 0;
       const updated = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : 'Never';
       const status = s.status === 'blocked' ? 'Blocked' : 'Active';
-      csv += `"${shopName}","${s.ownerEmail || 'N/A'}","${status}","${s.planType || 'Free'}","${s.expiryDate || 'No Expiry'}","${s.paymentStatus || 'Paid'}",${productCount},${salesCount},${staffCount},${Math.round((s.sizeBytes||0)/ADMIN_DOC_LIMIT*100)},"${s.lastLoginAt ? new Date(s.lastLoginAt).toLocaleString() : 'Never'}","${updated}"\n`;
+      csv += [csvCell(shopName), csvCell(s.ownerEmail || 'N/A'), csvCell(status), csvCell(s.planType || 'Free'), csvCell(s.expiryDate || 'No Expiry'), csvCell(s.paymentStatus || 'Paid'), productCount, salesCount, staffCount, Math.round((s.sizeBytes||0)/ADMIN_DOC_LIMIT*100), csvCell(s.lastLoginAt ? new Date(s.lastLoginAt).toLocaleString() : 'Never'), csvCell(updated)].join(',') + '\n';
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -3070,12 +3511,12 @@ function renderPaymentFields(){
   if(grid){
     grid.innerHTML = PAYMENT_METHODS.map((m,i)=>{
       const isLastOdd = (PAYMENT_METHODS.length % 2 === 1 && i === PAYMENT_METHODS.length-1);
-      return `<input type="number" id="${m.inputId}" min="0" value="0" oninput="payInputChanged()" placeholder="${m.icon} ${m.label} ৳"${isLastOdd ? ' style="grid-column:1/-1"' : ''}>`;
+      return `<input type="number" id="${m.inputId}" min="0" value="0" oninput="payInputChanged()" placeholder="${escapeHtml(m.icon)} ${escapeHtml(m.label)} ৳"${isLastOdd ? ' style="grid-column:1/-1"' : ''}>`;
     }).join('');
   }
   const qp = document.getElementById('quickPayGrid');
   if(qp){
-    qp.innerHTML = PAYMENT_METHODS.map(m=>`<button onclick="quickPay('${m.key}')">Full ${m.label}</button>`).join('') + `<button data-feat="ledger" onclick="quickPay('due')">Full Due</button>`;
+    qp.innerHTML = PAYMENT_METHODS.map(m=>`<button onclick="quickPay('${escapeJsAttr(m.key)}')">Full ${escapeHtml(m.label)}</button>`).join('') + `<button data-feat="ledger" onclick="quickPay('due')">Full Due</button>`;
   }
 }
 /* ===================== AUTH / FIREBASE BOOTSTRAP ===================== */
@@ -3397,6 +3838,14 @@ async function initAfterAuth(user){
       state = remote;
       hydrateStateDefaults(state);
     } else {
+      // No shop document. A shop can only be created by the Super Admin, so any other account is simply not activated.
+      if(user.uid !== SUPER_ADMIN_UID){
+        try{ await window.Firebase.logout(); }catch(e){}
+        hideAppLoading();
+        showLoginScreen();
+        showAlertDialog('আপনার অ্যাকাউন্টের জন্য কোনো দোকান চালু করা নেই। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।\n\n(No shop is activated for this account. Please contact the administrator.)', {icon:'🔒', title:'Account Not Activated'});
+        return;
+      }
       state = emptyState();
       await window.Firebase.saveState(currentShopId, state);
     }
@@ -3410,6 +3859,7 @@ async function initAfterAuth(user){
     logRegularAction('Login', 'User logged in successfully');
     refillInvoicePool();             // [স্পিড ফিক্স] প্রথম বিক্রির আগেই Invoice নম্বর রেডি
     setTimeout(optimizeStoredImages, 4000);
+    setTimeout(checkDeviceClock, 2500);
     setTimeout(promptImageMigration, 3500);   // পুরনো প্রোডাক্ট ছবি থাকলে ব্যাকআপসহ সরানোর অফার
     if(unsubscribeState) unsubscribeState();
     unsubscribeState = window.Firebase.watchState(currentShopId, function(remoteState){
@@ -3488,7 +3938,7 @@ async function handleExcelImport(event){
       const purchase = parseFloat(m.purchase)||0;
       const sell = parseFloat(m.sell)||0;
       const stock = parseFloat(m.stock)||0;
-      const emoji = String(m.emoji||'').trim();
+      const emoji = m.emoji ? sanitizeEmoji(m.emoji) : '';
       const category = String(m.category||'').trim();
       const brand = String(m.brand||'').trim();
       const unit = String(m.unit||'').trim();
@@ -3497,7 +3947,9 @@ async function handleExcelImport(event){
         existing.name = name;
         existing.purchase = purchase;
         existing.sell = sell;
+        const _impBefore = stockSnapshotOf(existing);
         existing.stock = stock;
+        logStockChanges(_impBefore, stockSnapshotOf(existing), 'Excel import');
         if(emoji) existing.emoji = emoji;
         if(category) existing.category = category;
         if(brand) existing.brand = brand;
@@ -3554,6 +4006,7 @@ const LABEL_INFO_FIELDS = [
   {id:'mrp', label:'MRP (price tag)', checked:true, size:11},
 ];
 let labelSelection = {}; // productId -> qty (in-memory only, resets per session)
+let labelQtyDraft = {};  // qty typed for a product that is not ticked yet — used when it is ticked later
 
 function getLabelPrefs(){ return (state && state.settings && state.settings.labelPrefs) || {}; }
 function getSavedLabelSizes(){ return (state && state.settings && Array.isArray(state.settings.labelSizes)) ? state.settings.labelSizes : []; }
@@ -3696,14 +4149,14 @@ function renderLabelProductsTable(){
   const list = getSellableItems().filter(p=>!q || p.name.toLowerCase().includes(q) || (p.sku||'').toLowerCase().includes(q));
   box.innerHTML = list.map(p=>{
     const checked = labelSelection.hasOwnProperty(p.key);
-    const qty = checked ? labelSelection[p.key] : (p.stock || 1);
+    const qty = checked ? labelSelection[p.key] : (labelQtyDraft.hasOwnProperty(p.key) ? labelQtyDraft[p.key] : (p.stock || 1));
     const displayName = p.variationValue ? `${p.name} (${p.variationValue})` : p.name;
-    return `<tr data-search="${escapeHtml((displayName + ' ' + (p.sku||'')).toLowerCase())}">
+    return `<tr data-search="${escapeHtml((displayName + ' ' + (p.sku||'')).toLowerCase())}" data-key="${escapeHtml(p.key)}" class="label-row" style="cursor:pointer" onclick="onLabelRowClick(event, '${escapeJsAttr(p.key)}')">
       <td><input type="checkbox" onchange="toggleLabelProduct('${escapeJsAttr(p.key)}', this.checked)" ${checked?'checked':''} style="width:16px;height:16px"></td>
       <td>${productIconHTML(p, 20)} ${escapeHtml(displayName)}</td>
       <td>${escapeHtml(p.sku||'-')}</td>
       <td>${p.stock}</td>
-      <td><input type="number" min="1" value="${qty}" onchange="setLabelQty('${escapeJsAttr(p.key)}', this.value)" style="width:90px;padding:8px;border:1px solid var(--line);border-radius:8px"></td>
+      <td><input type="number" min="1" value="${qty}" onclick="event.stopPropagation()" oninput="setLabelQty('${escapeJsAttr(p.key)}', this.value, true)" onchange="setLabelQty('${escapeJsAttr(p.key)}', this.value)" style="width:90px;padding:8px;border:1px solid var(--line);border-radius:8px"></td>
     </tr>`;
   }).join('') || `<tr><td colspan="5" class="sub" style="text-align:center;padding:20px 0">No products found</td></tr>`;
 }
@@ -3717,21 +4170,39 @@ function filterLabelProductsTable(){
 function toggleLabelProduct(key, isChecked){
   if(isChecked){
     const p = findSellable(key);
-    labelSelection[key] = p ? (p.stock || 1) : 1;
+    // use the quantity the user already typed in this row; only if none was typed, default to the stock
+    labelSelection[key] = labelQtyDraft.hasOwnProperty(key) ? labelQtyDraft[key] : (p ? (p.stock || 1) : 1);
   } else {
+    if(labelSelection.hasOwnProperty(key)) labelQtyDraft[key] = labelSelection[key];   // remember it if ticked again
     delete labelSelection[key];
   }
   updateLabelSelCount();
 }
-function setLabelQty(key, val){
-  const qty = Math.max(1, Math.min(1000, parseInt(val)||1));
+// A click anywhere on the product row ticks / unticks it (the tick box and the quantity box keep their own behaviour)
+function onLabelRowClick(ev, key){
+  const t = ev && ev.target;
+  if(t && t.closest && t.closest('input, button, select, a, label')) return;
+  const tr = t && t.closest ? t.closest('tr') : null;
+  const box = tr ? tr.querySelector('input[type="checkbox"]') : null;
+  if(!box) return;
+  box.checked = !box.checked;
+  toggleLabelProduct(key, box.checked);
+  const q = tr.querySelector('input[type="number"]');
+  if(q && box.checked && labelSelection.hasOwnProperty(key)) q.value = labelSelection[key];
+}
+function setLabelQty(key, val, live){
+  const raw = parseInt(val);
+  if(live && isNaN(raw)) return;                       // while typing (box temporarily empty) change nothing
+  const qty = Math.max(1, Math.min(1000, raw || 1));
   if(labelSelection.hasOwnProperty(key)) labelSelection[key] = qty;
+  else labelQtyDraft[key] = qty;                        // not ticked yet: remember it for when it is ticked
 }
 function toggleAllLabelProducts(select){
   if(select){
-    getSellableItems().forEach(p=>{ if(p.sku) labelSelection[p.key] = labelSelection[p.key] || (p.stock || 1); });
+    getSellableItems().forEach(p=>{ if(p.sku) labelSelection[p.key] = labelSelection[p.key] || (labelQtyDraft.hasOwnProperty(p.key) ? labelQtyDraft[p.key] : (p.stock || 1)); });
   } else {
     labelSelection = {};
+    labelQtyDraft = {};
   }
   renderLabelProductsTable();
   updateLabelSelCount();
@@ -4048,7 +4519,7 @@ function printBarcodeLabel(id){
   if(!p) return;
   const isVariable = p.productType==='variable' && Array.isArray(p.variations) && p.variations.length;
   if(!isVariable && !p.sku){ showAlertDialog('This product has no SKU/barcode set. Please edit it and add a SKU first.', {icon:'⚠️'}); return; }
-  labelSelection = {};
+  labelSelection = {}; labelQtyDraft = {};
   getSellableItems().filter(x=>x.refId===id).forEach(x=>{ if(x.sku) labelSelection[x.key] = x.stock || 1; });
   show('barcodePrint');
   renderBarcodePrintScreen();
@@ -4056,7 +4527,7 @@ function printBarcodeLabel(id){
 function printAllBarcodeLabels(){
   const withSku = getSellableItems().filter(p=>p.sku);
   if(!withSku.length){ showAlertDialog('No products have a SKU/barcode set.', {icon:'⚠️'}); return; }
-  labelSelection = {};
+  labelSelection = {}; labelQtyDraft = {};
   withSku.forEach(p=>{ labelSelection[p.key] = Math.max(1, Math.min(50, p.stock||1)); });
   show('barcodePrint');
   renderBarcodePrintScreen();
@@ -4537,15 +5008,31 @@ function showToast(message, type = 'success') {
 
 // ৩. Single Item Discount
 function addDiscountToCart(index) {
-  if(!cart[index]) return;
-  const currentDisc = cart[index].disc || 0;
-  showPromptDialog(`Discount in ৳ for ALL ${cart[index].qty} piece(s) of "${cart[index].name}" together (line total ${fmt(r2(cart[index].price*cart[index].qty))}):`, currentDisc, {
-    type: 'number', min: 0, max: cart[index].price * cart[index].qty
-  }).then(val => {
-    if(val !== null) {
-      cart[index].disc = lineDisc({price: cart[index].price, qty: cart[index].qty, disc: r2(parseFloat(val) || 0)});   // never more than the item's own amount
-      renderCart();
+  const line = cart[index];
+  if(!line) return;
+  const lineAmount = r2(line.price * line.qty);
+  const usePct = (+line.discPct || 0) > 0;
+  openFormModal(`Discount: ${line.name} (line total ${fmt(lineAmount)})`, [
+    {id:'dtype', label:'Discount type', type:'select', value: usePct ? 'percent' : 'amount', options:[
+      {value:'percent', label:'% Percent (of this item\'s line total)'},
+      {value:'amount',  label:'৳ Amount (for ALL ' + line.qty + ' piece(s) together)'}
+    ]},
+    {id:'dvalue', label:'Discount value (0 = remove discount)', type:'number', value: usePct ? line.discPct : (line.disc || 0)}
+  ], (v)=>{
+    const cur = cart[index];
+    if(!cur || cur !== line){ return true; }   // the cart changed while the box was open
+    const val = parseFloat(v.dvalue);
+    if(isNaN(val) || val < 0){ showAlertDialog('Please enter a valid discount (0 or more).'); return false; }
+    if(v.dtype === 'percent'){
+      if(val > 100){ showAlertDialog('Percent discount cannot be more than 100%.'); return false; }
+      cur.discPct = val;
+      if(val === 0) cur.disc = 0;                       // 0 removes the discount
+      recalcLineDisc(cur);
+    } else {
+      cur.discPct = 0;
+      cur.disc = lineDisc({price: cur.price, qty: cur.qty, disc: r2(val)});   // never more than the item's own amount
     }
+    renderCart();
   });
 }
 
@@ -4832,6 +5319,7 @@ function openEditExpense(realIndex) {
     ensureExpenseCategories();
 
     document.getElementById('expenseEditId').value = realIndex;
+    _expenseEditItem = item;
     const title = document.getElementById('expenseModalTitle');
     if (title) title.textContent = 'Edit Expense';
 
@@ -4849,6 +5337,7 @@ function openEditExpense(realIndex) {
 }
 
 // ===== Delete ফাংশন =====
+let _expenseEditItem = null;   // the cash entry being edited (found again by reference, never by a stale array position)
 async function deleteExpense(realIndex) {
     const item = state.cash[realIndex];
     if (!item) return;
@@ -4856,7 +5345,10 @@ async function deleteExpense(realIndex) {
     const ok = await showConfirmDialog(`Are you sure you want to delete this expense (${fmt(item.amount)})?`, {danger:true, title:'Delete Expense'});
     if (!ok) return;
 
-    state.cash.splice(realIndex, 1);
+    // the list may have changed (another device) while the box was open — find the very same entry again
+    const nowIdx = state.cash.indexOf(item);
+    if (nowIdx < 0) { showAlertDialog('This entry was changed on another device. The list has been refreshed — please try again.', {icon:'🔄'}); renderExpenseLedger(); return; }
+    state.cash.splice(nowIdx, 1);
     save(); // Firestore-এ সেভ
     renderExpenseLedger(); renderCashTable(); renderDashboard();
 }
@@ -4871,15 +5363,17 @@ function saveExpense() {
 
     const editId = document.getElementById('expenseEditId').value;
 
-    if (editId !== "" && state.cash[parseInt(editId)]) {
-        // Edit Mode
-        const idx = parseInt(editId);
+    if (editId !== "") {
+        // Edit Mode — the entry is found by reference; if another device replaced the data meanwhile we stop instead of changing a wrong row
+        const idx = _expenseEditItem ? state.cash.indexOf(_expenseEditItem) : -1;
+        if (idx < 0) { showAlertDialog('This entry was changed on another device. Please close this box and open it again.', {icon:'🔄'}); return; }
         state.cash[idx].category = category;
         state.cash[idx].desc = desc;
         state.cash[idx].amount = amount;
     } else {
         // Add Mode
         state.cash.push({
+            id: uid(),
             time: nowTime(),
             date: todayStr(),
             category: category,
@@ -4890,6 +5384,7 @@ function saveExpense() {
     }
 
     document.getElementById('expenseEditId').value = ''; // রিসেট
+    _expenseEditItem = null;
     save(); renderExpenseLedger(); renderCashTable(); renderDashboard();
     closeExpenseModal();
 }
@@ -5747,7 +6242,8 @@ function exportProductsCSV(){
   if(!_exportGuard()) return;
   try{
     const {products} = buildProductExportData();
-    const ws = XLSX.utils.json_to_sheet(products);
+    const safeProducts = products.map(r => { const o = {}; Object.keys(r).forEach(k => { o[k] = (typeof r[k] === 'string') ? csvFormulaSafe(r[k]) : r[k]; }); return o; });
+    const ws = XLSX.utils.json_to_sheet(safeProducts);
     const csv = XLSX.utils.sheet_to_csv(ws);
     // UTF-8 BOM so Microsoft Excel opens Bangla text correctly
     _downloadTextFile('products_export_' + todayStr() + '.csv', '\ufeff' + csv, 'text/csv;charset=utf-8;');
@@ -6262,10 +6758,14 @@ async function deleteSaleHistory(invoice){
   const sale = (state.sales||[]).find(x=>x.invoice === invoice);
   if(!sale) return;
   const ok = await showConfirmDialog(
-    `Delete sale ${invoice} (${fmt(sale.total||0)}) and its accounts (cash entries, due ledger rows, returns)? The customer's totals and due will be adjusted. Stock is not changed. This cannot be undone.`,
+    `Delete sale ${invoice} (${fmt(sale.total||0)}) and its accounts (cash entries, due ledger rows, returns)? The customer's totals, due and points will be adjusted. This cannot be undone.`,
     {danger:true, icon:'🗑️', title:'Delete This Sale', okLabel:'Continue'});
   if(!ok) return;
+  const restock = await showConfirmDialog(
+    `Put the items of this sale back into stock?\n\nChoose "Yes" if the sale was a mistake and the goods are still in the shop. Choose "No" if the goods really left (you are only cleaning old history).`,
+    {icon:'📦', title:'Restore Stock?', okLabel:'Yes, restore stock', cancelLabel:'No, keep stock as it is'});
   if(!(await confirmShopPassword())) return;
+  if(restock){ (sale.items||[]).forEach(it=>{ if(it && it.id) adjustStock(it.id, +it.qty || 0); }); }
   state.sales = state.sales.filter(x=>x !== sale);
   state.returns = (state.returns||[]).filter(r=>r.invoice !== invoice);
   state.ledger = (state.ledger||[]).filter(l=>l.invoice !== invoice);
@@ -6276,7 +6776,8 @@ async function deleteSaleHistory(invoice){
   const cust = (state.customers||[]).find(x=>x.name === sale.customer);
   if(cust){
     cust.totalPurchase = Math.max(0, (+cust.totalPurchase||0) - (+sale.total||0));
-    cust.due = Math.max(0, (+cust.due||0) - (+sale.due||0));
+    cust.due = r2(Math.max(0, (+cust.due||0) - (+sale.due||0)));   // sale.due = what is still unpaid on this invoice
+    cust.points = Math.max(0, (+cust.points||0) + (+sale.pointsUsed||0) - Math.floor((+sale.total||0) / 100));   // used points come back, earned points go
   }
   save();
   logRegularAction('Sale History Deleted', 'Invoice: ' + invoice);
@@ -6409,51 +6910,6 @@ function applyFeatures(f, rerender){
 ensureFeatureStyle();
 stampFeatureTargets();
 
-/* ---- Super Admin: choose modules for a shop ---- */
-let _featDraftShopId = null;
-function openShopFeatures(shopId){
-  if(currentUid !== SUPER_ADMIN_UID) return;
-  const s = (_adminShopsCache||[]).find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
-  if(!s){ showAlertDialog('Shop not found — please refresh.'); return; }
-  _featDraftShopId = shopId;
-  const shopName = (s.data && s.data.settings && s.data.settings.storeName) || s.ownerEmail || shopId;
-  document.getElementById('featuresShopName').textContent = shopName;
-  const cur = s.features || {};
-  let html = '', group = '';
-  FEATURES.forEach(ft=>{
-    if(ft.group !== group){ group = ft.group; html += `<div class="feat-group">${group === 'Screens' ? 'Menu screens' : 'Tools inside the screens'}</div>`; }
-    html += `<label class="feat-row"><input type="checkbox" data-fkey="${ft.key}" ${featureValue(cur, ft.key) ? 'checked' : ''}><span class="feat-text"><b>${escapeHtml(ft.label)}</b><small>${escapeHtml(ft.desc)}</small></span></label>`;
-  });
-  document.getElementById('featuresBody').innerHTML = html;
-  document.getElementById('featuresModal').classList.add('show');
-}
-function closeShopFeatures(){ document.getElementById('featuresModal').classList.remove('show'); }
-function applyFeaturePreset(name){
-  const p = FEATURE_PRESETS[name]; if(!p) return;
-  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ i.checked = p.on.includes(i.dataset.fkey); });
-}
-function featuresSelectAll(v){
-  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ i.checked = !!v; });
-}
-async function saveShopFeatures(){
-  if(currentUid !== SUPER_ADMIN_UID){ showAlertDialog('Unauthorized action.'); return; }
-  const shopId = _featDraftShopId; if(!shopId) return;
-  const features = {};
-  document.querySelectorAll('#featuresBody input[data-fkey]').forEach(i=>{ features[i.dataset.fkey] = i.checked; });
-  const s = (_adminShopsCache||[]).find(x=>x.id===shopId) || (_adminShopsRaw||[]).find(x=>x.id===shopId);
-  const shopName = (s && s.data && s.data.settings && s.data.settings.storeName) || shopId;
-  const offList = FEATURES.filter(x=>!features[x.key]).map(x=>x.label);
-  try{
-    await window.Firebase.setShopFeatures(shopId, features);
-    await window.Firebase.logAdminAction('Modules Updated', shopId, shopName, offList.length ? 'Off: ' + offList.join(', ') : 'All modules on');
-    closeShopFeatures();
-    showToast('✅ Modules saved for ' + shopName, 'success');
-    refreshAdminPanel();
-  }catch(e){
-    console.error(e);
-    showAlertDialog('Could not save the modules: ' + ((e && (e.message || e.code)) || 'error'), {icon:'❌'});
-  }
-}
 
 
 /* ================= SUPER ADMIN TOOLS: plans, payments, notes, block message, backup, announcements, rules, new shop, recycle bin ================= */
@@ -7102,7 +7558,7 @@ function openNewShopModal(){
     <div class="field"><label>Phone</label><input id="nsPhone"></div></div></div>
   <div class="sm-card"><h3>🔑 Login</h3><div class="sm-grid">
     <div class="field"><label>Email</label><input type="email" id="nsEmail" placeholder="owner@example.com"></div>
-    <div class="field"><label>Temporary password <span class="sub">(min 6)</span></label><input id="nsPass" value="${Math.random().toString(36).slice(2, 10)}"></div></div></div>
+    <div class="field"><label>Temporary password <span class="sub">(min 6)</span></label><input id="nsPass" value="${secureTempPassword()}"></div></div></div>
   <div class="sm-card"><h3>📦 Plan</h3><div class="sm-grid">
     <div class="field"><label>Plan</label><select id="nsPlan">${plans.map(p => `<option value="${escapeHtml(p.name)}"${p.name === df.planName ? ' selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select></div>
     <div class="field"><label>Expiry date</label><input type="date" id="nsExpiry" value="${exp}"></div>

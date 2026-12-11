@@ -3,11 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.sheetjs.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com wss://*.googleapis.com; frame-src https://*.firebaseapp.com https://*.web.app; worker-src 'self' blob:; media-src 'self' blob: mediastream:; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
 <title>SB POS SYSTEM — Showroom POS System</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/quagga/0.12.1/quagga.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.12.3/JsBarcode.all.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<!-- SheetJS 0.20.3 (the old 0.18.5 had known security holes: CVE-2023-30533, CVE-2024-22363) -->
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script type="module" src="firebase.js"></script>
 </head>
 <body>
@@ -131,7 +134,8 @@
    <div class="field"><label>VAT %</label><input type="number" id="vatPercent" min="0" step="0.01" value="0" oninput="renderCart()"></div>
    <div class="totalrow"><span>VAT (<span id="vatPercentShow">0</span>%)</span><b id="vatShow">৳0</b></div>
    <div class="totalrow grand"><span>Total</span><b id="total">৳0</b></div>
-   <div class="field" style="margin-top:12px"><label>Customer (optional)</label><div style="display:flex;gap:6px;align-items:stretch"><select id="posCustomer" style="flex:1"><option>Walk-in Customer</option></select><button type="button" class="btn soft" title="Add new customer" onclick="openAddCustomerFromPOS()">＋ Add</button></div></div>
+   <div class="field" style="margin-top:12px"><label>Customer (optional)</label><div style="display:flex;gap:6px;align-items:stretch"><select id="posCustomer" style="flex:1" onchange="onPosCustomerChanged()"><option>Walk-in Customer</option></select><button type="button" class="btn soft" title="Add new customer" onclick="openAddCustomerFromPOS()">＋ Add</button></div></div>
+    <div id="posPointsBox" style="display:none;margin-top:8px;padding:8px 10px;border:1px dashed var(--line);border-radius:9px;font-size:13px"><div>⭐ <b id="posPointsInfo"></b></div><div class="inline2" style="margin-top:6px"><input type="number" id="posPointsUse" min="0" step="1" placeholder="Points to use" oninput="onPointsInput()"><button type="button" class="btn soft" onclick="useAllPoints()">Use all</button></div></div>
    <div class="field"><label>Payment split</label><div class="formgrid" id="paymentFieldsGrid" style="grid-template-columns:repeat(2,1fr);gap:6px;margin-top:0"></div></div>
    <div class="paygrid" id="quickPayGrid" style="grid-template-columns:repeat(3,1fr)"></div>
    <div class="totalrow"><span>Paid</span><b id="paidShow">৳0</b></div>
@@ -169,15 +173,15 @@
  </div>
 </section>
 
-<section id="customers" class="screen"><div class="panel"><div class="head"><h2>Customers</h2><button class="btn primary" onclick="openAddCustomer()">＋ New Customer</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Customer</th><th>Mobile</th><th>Address</th><th>Total Purchase</th><th>Due</th><th>Last Purchase</th><th>Actions</th></tr></thead><tbody id="customersTableBody"></tbody></table></div></div></section>
+<section id="customers" class="screen"><div class="panel"><div class="head"><h2>Customers</h2><button class="btn primary" onclick="openAddCustomer()">＋ New Customer</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Customer</th><th>Mobile</th><th>Address</th><th>Total Purchase</th><th>Due</th><th>Last Purchase</th><th>⭐ Points</th><th>Actions</th></tr></thead><tbody id="customersTableBody"></tbody></table></div></div></section>
 
 <section id="ledger" class="screen"><div class="grid"><div class="panel"><div class="head"><h2>Customer Due Ledger</h2><button class="btn primary" onclick="openReceivePayment()">＋ Receive Payment</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Customer</th><th>Invoice</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody id="ledgerTableBody"></tbody></table></div></div><div class="panel"><div class="head"><h2>Total Outstanding</h2></div><div class="num danger" id="totalOutstanding">৳0</div><div class="sub" id="outstandingCount">Across 0 customers</div></div></div></section>
 
-<section id="cash" class="screen"><div class="cards"><div class="card"><div class="label">Opening Cash</div><div class="num" id="statOpeningCash">৳0</div></div><div class="card"><div class="label">Cash In</div><div class="num" id="statCashIn">৳0</div></div><div class="card"><div class="label">Cash Out</div><div class="num" id="statCashOut">৳0</div></div><div class="card"><div class="label">Expected Closing</div><div class="num" id="statClosingCash">৳0</div></div></div><div class="panel" style="margin-top:15px"><div class="head"><h2>Today's Cash Flow</h2><button class="btn primary" onclick="openAddExpense()">＋ Add Expense</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Time</th><th>Description</th><th>Type</th><th>Amount</th></tr></thead><tbody id="cashTableBody"></tbody></table></div></div></section>
+<section id="cash" class="screen"><div class="cards"><div class="card"><div class="label">Opening Cash</div><div class="num" id="statOpeningCash">৳0</div><button class="link" style="margin-top:4px" onclick="openSetOpeningCash()">✏️ Set opening cash</button></div><div class="card"><div class="label">Cash In</div><div class="num" id="statCashIn">৳0</div></div><div class="card"><div class="label">Cash Out</div><div class="num" id="statCashOut">৳0</div></div><div class="card"><div class="label">Expected Closing</div><div class="num" id="statClosingCash">৳0</div></div></div><div class="panel" style="margin-top:15px"><div class="head"><h2>Today's Cash Flow</h2><button class="btn primary" onclick="openAddExpense()">＋ Add Expense</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Time</th><th>Description</th><th>Type</th><th>Amount</th></tr></thead><tbody id="cashTableBody"></tbody></table></div></div></section>
 
 <section id="purchases" class="screen">
-<div class="panel"><div class="head"><h2>Purchase / Stock In</h2><button class="btn primary" onclick="openNewPurchase()">＋ New Purchase</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Supplier</th><th>Invoice</th><th>Items</th><th>Total</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody id="purchasesTableBody"></tbody></table></div></div>
-<div class="panel" style="margin-top:15px"><div class="head"><h2>Suppliers</h2><button class="btn primary" onclick="openAddSupplier()">＋ Add Supplier</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Supplier Name</th><th>Phone</th><th>Address</th><th>Actions</th></tr></thead><tbody id="suppliersTableBody"></tbody></table></div></div>
+<div class="panel"><div class="head"><h2>Purchase / Stock In</h2><button class="btn primary" onclick="openNewPurchase()">＋ New Purchase</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Supplier</th><th>Invoice</th><th>Items</th><th>Total</th><th>Paid</th><th>Due</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody id="purchasesTableBody"></tbody></table></div></div>
+<div class="panel" style="margin-top:15px"><div class="head"><h2>Suppliers <span id="suppliersTotalDue" class="sub" style="font-weight:600"></span></h2><button class="btn primary" onclick="openAddSupplier()">＋ Add Supplier</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Supplier Name</th><th>Phone</th><th>Address</th><th>Payable (Due)</th><th>Actions</th></tr></thead><tbody id="suppliersTableBody"></tbody></table></div></div>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>Purchase Return History</h2></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Invoice</th><th>Supplier</th><th>Product</th><th>Qty</th><th>Amount</th></tr></thead><tbody id="purchaseReturnsTableBody"></tbody></table></div></div>
 </section>
 
@@ -232,7 +236,7 @@
 <div class="head"><h2>🧾 Invoice & POS Settings</h2></div>
 <div class="formgrid">
  <div class="field"><label>Invoice Prefix</label><input id="settingInvoicePrefix" placeholder="INV-" value="INV-"></div>
- <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div>
+ <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div><div class="field"><label>Loyalty point value (৳ per point, 0 = points cannot be used)</label><input id="settingLoyaltyPointValue" type="number" min="0" step="0.01" placeholder="1"></div>
  <div class="field"><label>Currency Symbol</label>
   <select id="settingCurrencySymbol">
    <option value="৳">৳ (BDT)</option>
@@ -455,20 +459,6 @@
 </section>
 
 <!-- Admin notification drawer (opened from the bell icon in the header) -->
-<div class="modal" id="featuresModal" style="z-index:60"><div class="receiptWrap" style="width:620px;max-width:95vw;max-height:90vh;overflow-y:auto">
- <h2 style="margin:0 0 4px;font-size:17px">⚙️ Modules — <span id="featuresShopName"></span></h2>
- <p class="sub" style="margin:0 0 12px">Switch on only what this shop needs. A module that is off is hidden and cannot be used. Takes effect at once, even while they are logged in.</p>
- <div class="feat-presets"><span class="sub">Quick set:</span>
-  <button class="btn soft" onclick="applyFeaturePreset('basic')">Basic</button>
-  <button class="btn soft" onclick="applyFeaturePreset('standard')">Standard</button>
-  <button class="btn soft" onclick="applyFeaturePreset('full')">Full</button>
-  <button class="link" onclick="featuresSelectAll(true)">All on</button>
-  <button class="link" onclick="featuresSelectAll(false)">All off</button>
- </div>
- <div id="featuresBody"></div>
- <p class="sub" style="margin:10px 0 0">Always on: Dashboard, New Sale / POS, Products &amp; Stock, Settings.</p>
- <div class="modalBtns" style="margin-top:14px"><button class="btn soft" onclick="closeShopFeatures()">Cancel</button><button class="btn primary" onclick="saveShopFeatures()">Save</button></div>
-</div></div>
 <div class="modal" id="shopMgrModal" style="z-index:60"><div class="receiptWrap sm-wrap">
  <div class="sm-head"><div><h2 id="smTitle" style="margin:0;font-size:18px"></h2><p class="sub" id="smSub" style="margin:3px 0 0"></p></div><button class="admin-mini-btn" onclick="closeShopManager()">✕</button></div>
  <div class="sm-chips" id="smChips"></div>
@@ -593,9 +583,12 @@
  <div class="formgrid">
   <div class="field" style="grid-column:1/-1"><label>Supplier (optional)</label><div style="display:flex;gap:6px"><select id="pu_supplier" style="flex:1;padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"></select><button type="button" class="btn soft" onclick="quickAddSupplierInline('pu_supplier')">＋</button></div></div>
   <div class="field" style="grid-column:1/-1"><label>Purchase Invoice No</label><input id="pu_invoice"></div>
-  <div class="field" style="grid-column:1/-1"><label>Product</label><div style="display:flex;gap:6px"><select id="pu_product" style="flex:1;padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"></select><button type="button" class="btn soft" onclick="openAddProductFromPurchase()">＋</button></div></div>
-  <div class="field"><label>Quantity</label><input id="pu_qty" type="number" min="1" value="1"></div>
+  <div class="field" style="grid-column:1/-1"><label>Product</label><div style="display:flex;gap:6px"><select id="pu_product" onchange="puProductChanged()" style="flex:1;padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"></select><button type="button" class="btn soft" onclick="openAddProductFromPurchase()">＋</button></div></div>
+  <div class="field"><label>Quantity</label><input id="pu_qty" type="number" min="1" value="1" oninput="puUpdateTotalHint()"></div>
+  <div class="field"><label>Unit cost (৳) — price per piece in this purchase</label><input id="pu_cost" type="number" min="0" step="any" oninput="puUpdateTotalHint()"></div>
+  <div class="sub" id="pu_totalHint" style="grid-column:1/-1;font-weight:700"></div>
   <div class="field"><label>Payment Method</label><select id="pu_paymentMethod" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"></select></div>
+  <div class="field" style="grid-column:1/-1"><label>Paid now (৳) — leave empty if you paid in full</label><input id="pu_paid" type="number" min="0" step="any" placeholder="Empty = full payment. Less than total = the rest becomes the supplier's due (a supplier must be selected)"></div>
  </div>
  <div class="modalBtns" style="margin-top:16px"><button class="btn soft" onclick="closePurchaseFormModal()">Cancel</button><button class="btn primary" onclick="savePurchaseForm()">Save</button></div>
 </div></div>
@@ -640,15 +633,6 @@
 <div id="barcodePrintArea"></div>
 <div id="print-area"></div>
 
-<div class="modal" id="planModal"><div class="receiptWrap" style="width:400px;max-width:92vw">
- <h2 style="margin:0 0 4px">Edit Plan</h2>
- <p class="sub" id="planShopName" style="margin:0 0 12px"></p>
- <input type="hidden" id="planShopId">
- <div class="field"><label>Plan</label><select id="planType"><option value="Free">Free</option><option value="Premium">Premium</option></select></div>
- <div class="field"><label>Expiry Date (খালি = No Expiry)</label><input type="date" id="planExpiry"></div>
- <div class="field"><label>Payment</label><select id="planPayment"><option value="Paid">Paid</option><option value="Due">Due</option></select></div>
- <div class="modalBtns"><button class="btn soft" onclick="closePlanModal()">Cancel</button><button class="btn" onclick="savePlanModal()">Save</button></div>
-</div></div>
 
 <div class="mobile"><button class="active" data-screen="dashboard" onclick="show('dashboard')">⌂<br>Home</button><button data-screen="pos" onclick="show('pos')">＋<br>Sale</button><button data-screen="products" onclick="show('products')">▣<br>Stock</button><button data-screen="customers" onclick="show('customers')">♙<br>Customer</button><button data-screen="ledger" onclick="show('ledger')">৳<br>Due</button><button onclick="toggleMobileMore()">☰<br>More</button></div>
 
