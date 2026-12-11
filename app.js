@@ -1114,6 +1114,7 @@ function handleScanEnter(e){
 
   const p = findSellableBySku(code);
   if(p){
+    _lastScanAt = Date.now();
     addToCart(p.key);
     box.value = ''; // স্ক্যান করা কোড মুছে ফেলা হচ্ছে
     filterProducts();
@@ -1130,6 +1131,9 @@ async function openReceipt(){
     showAlertDialog('সুপার অ্যাডমিন মোডে আপনি বিক্রি করতে পারবেন না। এটি শুধু দেখার জন্য।', {icon:'🚫', title:'Not Allowed'});
     return;
   }
+  // A barcode scanner's Enter can reach the Pay button (it keeps the focus after a mouse click). A scan never means "pay":
+  // ignore a Pay press that arrives within 0.8 s of a scan. The cashier's own click/Enter comes much later.
+  if(Date.now() - _lastScanAt < 800) return;
   if(!cart.length){ showAlertDialog('Add at least one product to the cart first.', {icon:'🛒'}); return; }
   const customer = document.getElementById('posCustomer').value || 'Walk-in Customer';
   cart.forEach(x=>{ x.price = r2(x.price); x.disc = lineDisc(x); });   // cleaned once, so the saved sale can never hold a negative line
@@ -1293,6 +1297,7 @@ async function openReceipt(){
   cart = [];
   renderCart();
   resetPOSExtras();
+  if(autoPrint) focusScanBox();   // no receipt page: ready for the next customer's first scan
   // [স্পিড ফিক্স] রিসিট আগে স্ক্রিনে আসবে; ভারী টেবিল/ড্যাশবোর্ড রিফ্রেশ তার পরে, ব্যাকগ্রাউন্ডে
   requestAnimationFrame(()=>setTimeout(()=>{
     try{
@@ -1304,7 +1309,7 @@ async function openReceipt(){
       renderCashTable();
       renderDashboard();
     }catch(e){ console.warn('Refresh after sale failed', e); }
-    if(autoPrint) printElement('receipt');   // the sale is already saved; the print window opens now
+    if(autoPrint){ printElement('receipt'); focusScanBox(); }   // the sale is already saved; the print window opens now
   }, 0));
 }
 // শুধু বিক্রি হওয়া পণ্যগুলোর Stock লেখা আপডেট — পুরো grid নতুন করে বানানো হয় না
@@ -1359,7 +1364,7 @@ async function takeInvoiceNumber(){
   if(_invoicePool.length <= 1) refillInvoicePool();     // পরের বিক্রির জন্য ব্যাকগ্রাউন্ডে আগে থেকে নিয়ে রাখা
   return n;
 }
-function closeReceipt(){ document.getElementById('receiptModal').classList.remove('show'); }
+function closeReceipt(){ document.getElementById('receiptModal').classList.remove('show'); focusScanBox(); }
 
 /* ===================== CATEGORIES / BRANDS / UNITS (master data) ===================== */
 function ensureMetaLists(){
@@ -4639,7 +4644,22 @@ function closeCameraScanner(){
 /* ===== Global barcode scanner listener (works when the POS screen is active) ===== */
 let scanBuffer = '';
 let scanTimer = null;
-document.addEventListener('keydown', function(e){
+let _lastScanAt = 0;   // when a barcode was last scanned (openReceipt ignores a "Pay" press that arrives right after a scan)
+// After a scan / a finished sale the cursor goes back to the scan box, so the scanner's Enter can never press a button
+// that was clicked earlier (Pay & Print, + / − in the cart ...). On touch-only screens we only drop the button focus,
+// so the on-screen keyboard does not pop up.
+function focusScanBox(){
+  try{
+    const posScreen = document.getElementById('pos');
+    if(!posScreen || !posScreen.classList.contains('active')) return;
+    const a = document.activeElement;
+    if(a && typeof a.blur === 'function' && a.tagName !== 'INPUT' && a.tagName !== 'SELECT' && a.tagName !== 'TEXTAREA') a.blur();
+    if(window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return;
+    const box = document.getElementById('search');
+    if(box) box.focus();
+  }catch(e){}
+}
+function onGlobalScanKey(e){
   const posScreen = document.getElementById('pos');
   const productsScreen = document.getElementById('products');
   const posActive = posScreen && posScreen.classList.contains('active');
@@ -4655,6 +4675,10 @@ document.addEventListener('keydown', function(e){
     if(scanBuffer.length >= 3){
       const code = scanBuffer;
       scanBuffer = '';
+      // This Enter belongs to the scanner only: it must not also "click" whatever button happens to have the focus.
+      e.preventDefault();
+      e.stopPropagation();
+      _lastScanAt = Date.now();
 
       if(posActive){
         const p = findSellableBySku(code);
@@ -4663,6 +4687,7 @@ document.addEventListener('keydown', function(e){
           const box = document.getElementById('search');
           if(box) box.value = '';
         }
+        focusScanBox();
       } else if(productsActive){
         const p = state.products.find(x=>(x.sku && x.sku.toLowerCase() === code.toLowerCase()) || (x.barcode && x.barcode === code) || (x.barcodeOld && x.barcodeOld === code) || (x.barcode8 && x.barcode8 === code));
         if(p){
@@ -4681,7 +4706,8 @@ document.addEventListener('keydown', function(e){
   if(e.key.length === 1){ scanBuffer += e.key; }
   clearTimeout(scanTimer);
   scanTimer = setTimeout(()=>{ scanBuffer = ''; }, 300);
-});
+}
+document.addEventListener('keydown', onGlobalScanKey, true);   // capture phase: runs before the focused button sees the key
 /* ===================== NUMBER TO WORDS ===================== */
 function amountInWords(n){
   n = r2(n);
