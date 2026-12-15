@@ -236,7 +236,7 @@
 <div class="head"><h2>🧾 Invoice & POS Settings</h2></div>
 <div class="formgrid">
  <div class="field"><label>Invoice Prefix</label><input id="settingInvoicePrefix" placeholder="INV-" value="INV-"></div>
- <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div><div class="field"><label>Loyalty point value (৳ per point, 0 = points cannot be used)</label><input id="settingLoyaltyPointValue" type="number" min="0" step="0.01" placeholder="1"></div>
+ <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div><div class="field"><label>Loyalty point value (৳ per point, 0 = points cannot be used)</label><input id="settingLoyaltyPointValue" type="number" min="0" step="0.01" placeholder="1"></div><div class="field"><label>Who can void (cancel) a wrong sale?</label><select id="settingVoidBy" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"><option value="owner">Owner only (recommended)</option><option value="manager">Owner and Manager</option></select></div><div class="field"><label>Quick review before payment when VAT / discount is used</label><select id="settingReviewBeforePay" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"><option value="on">On (recommended)</option><option value="off">Off</option></select></div>
  <div class="field"><label>Currency Symbol</label>
   <select id="settingCurrencySymbol">
    <option value="৳">৳ (BDT)</option>
@@ -337,11 +337,12 @@
   <div id="expenseLedgerList" style="display:grid; gap:15px;"></div>
  </div>
 </section>
+<div class="modal" id="voidedModal"><div class="receiptWrap" style="width:820px;max-width:95vw;max-height:85vh;overflow:auto"><h2 style="margin:0 0 4px">🚫 Voided Sales</h2><div class="sub" style="margin-bottom:10px">Sales that were cancelled because of a mistake. They are <b>not</b> counted in reports, stock or customer accounts. This list is the audit record: who cancelled, when and why.</div><div style="overflow:auto"><table><thead><tr><th>Voided on</th><th>Invoice</th><th>Customer</th><th>Items</th><th>Total</th><th>Reason</th><th>By</th></tr></thead><tbody id="voidedTableBody"></tbody></table></div><div style="margin-top:12px;text-align:right"><button class="btn" onclick="closeVoidedList()">Close</button></div></div></div>
 <section id="history" class="screen">
  <div class="panel">
   <div class="head">
    <h2>🧾 Sales History</h2>
-   <button class="btn danger-btn" id="historyDeleteAllBtn" onclick="deleteAllSalesHistory()">🗑️ Delete All History</button>
+   <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="historyVoidedBtn" onclick="openVoidedList()" style="display:none">🚫 Voided sales <span id="voidedCount"></span></button><button class="btn danger-btn" id="historyDeleteAllBtn" onclick="deleteAllSalesHistory()">🗑️ Delete All History</button></div>
   </div>
   <div class="cards" style="margin-bottom:15px;grid-template-columns:repeat(3,1fr)">
    <div class="card"><div class="label">Total Sales Records</div><div class="num" id="histCount">0</div></div>

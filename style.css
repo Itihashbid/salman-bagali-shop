@@ -991,3 +991,11 @@ body.dark .chip{ background:#22302b; border-color:#2f4a40; }
 .sd-profit{ font-size:16px; color:var(--green); padding-top:10px; }
 .sd-profit.neg{ color:var(--red); }
 .sd-warn{ margin:10px 0 0; padding:9px 12px; border-radius:10px; background:#fff4d6; color:#7a5a00; font-size:12.5px; line-height:1.45; }
+
+/* ================= VOID, DISCOUNT CHIP, VAT/DISCOUNT ATTENTION (added) ================= */
+.disc-chip{display:inline-flex;align-items:center;gap:5px;margin-top:6px;padding:5px 11px;border-radius:20px;border:1px solid var(--gold);background:#fbf6ea;color:#7a5e24;font-size:12px;font-weight:700;cursor:pointer;line-height:1.2;transition:background .15s,box-shadow .15s,transform .05s}
+.disc-chip:hover{background:#f5ecd3;box-shadow:0 2px 8px #b99b6140}
+.disc-chip:active{transform:scale(.97)}
+.disc-chip.on{background:var(--green);border-color:var(--green);color:#fff}
+.disc-chip.on:hover{background:var(--green2)}
+.attn{border-color:#e08a1e !important;background:#fff6e8 !important;box-shadow:0 0 0 2px #e08a1e33}

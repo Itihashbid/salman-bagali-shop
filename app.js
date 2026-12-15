@@ -101,6 +101,7 @@ function sanitizeState(s){
   each(s.purchaseReturns, x=> num(x, ['qty','amount']));
   each(s.returns, x=> num(x, ['qty','amount','vat','discount','cost']));
   each(s.stockAdjustments, x=> num(x, ['qty']));
+  each(s.voidedSales, x=>{ num(x, ['total','due']); each(x.items, it=> num(it, ['qty','price'])); });
   each(s.heldOrders, h=> each(h && h.items, it=> num(it, ['price','qty','cost','disc'])));
   if(Array.isArray(s.paymentMethods)){
     s.paymentMethods.forEach(m=>{
@@ -405,6 +406,7 @@ function emptyState(){
     _hydratedTaxRates: true,
     heldOrders: [],
     stockAdjustments: [],
+    voidedSales: [],
     expenseCategories: ['General', 'Market', 'Rent', 'Bills', 'Transport', 'Tea'],
     offers: [],
   };
@@ -430,6 +432,7 @@ function hydrateStateDefaults(s){
   if(reconcileInvoiceDues(s) && !isImpersonating){ setTimeout(()=>{ try{ save(); }catch(e){} }, 1500); }   // save the repaired data once
   if(!Array.isArray(s.heldOrders)) s.heldOrders = [];
   if(!Array.isArray(s.stockAdjustments)) s.stockAdjustments = [];
+  if(!Array.isArray(s.voidedSales)) s.voidedSales = [];
   if(!Array.isArray(s.expenseCategories) || !s.expenseCategories.length) s.expenseCategories = ['General', 'Market', 'Rent', 'Bills', 'Transport', 'Tea'];
   if(!Array.isArray(s.offers)) s.offers = [];
   // [ফিক্স #5.2] ট্যাক্স ডিফল্ট migration শুধু একবার চলবে (flag দিয়ে) — যাতে ইউজারের বেছে নেওয়া default রিলোডে রিসেট না হয়
@@ -514,6 +517,7 @@ function resetPOSExtras(){
   if(vp) vp.value = state.settings.vatPercent || 0;
   const _pu = document.getElementById('posPointsUse'); if(_pu) _pu.value = '';
   _pointsForCustomer = '';
+  const _pc = document.getElementById('posCustomer'); if(_pc) _pc.value = 'Walk-in Customer';   // every new sale starts as Walk-in
   _payAuto = true;
   PAYMENT_METHODS.forEach(m=>{
     const el = document.getElementById(m.inputId);
@@ -1052,7 +1056,7 @@ function renderCart(){
         <div class="cl-sub">${fmt(x.price)} each</div>
         ${(x.cost||0) <= 0 ? '<div class="cl-sub" style="color:var(--red)">⚠ no purchase price saved — profit will look too high</div>' : ''}
         ${x.discApplied > 0 ? `<div class="cl-sub" style="color:var(--gold)">Auto Discount: -${fmt(x.discApplied)}</div>` : ''}${x.disc > 0 ? `<div class="cl-sub" style="color:var(--red)">Discount${x.discPct > 0 ? ' (' + x.discPct + '%)' : ''}: -${fmt(x.disc)}</div>` : ''}
-        <div class="item-disc-btn" data-feat="discount" onclick="addDiscountToCart(${i})">${x.disc > 0 ? 'Edit Disc' : '+ Add Disc'}</div>
+        <button type="button" class="disc-chip${x.disc > 0 ? ' on' : ''}" data-feat="discount" onclick="addDiscountToCart(${i})" title="Give a discount on this item">🏷 ${x.disc > 0 ? ('Discount ' + (x.discPct > 0 ? '−' + x.discPct + '%' : '−' + fmt(x.disc))) : 'Discount'}</button>
       </div>
       <div class="qty"><button onclick="changeQty(${i},-1)">−</button><b>${x.qty}</b><button onclick="changeQty(${i},1)">+</button></div>
       <div class="cl-total">${fmt(x.price*x.qty - (x.disc||0))}</div>
@@ -1066,6 +1070,10 @@ function renderCart(){
   const cc = document.getElementById('cartCount');
   if(cc){ const n = cart.reduce((a,x)=>a+x.qty,0); cc.textContent = n; cc.style.display = n ? '' : 'none'; }
   const t = computeTotals();
+  // VAT / bill discount that differ from the shop's defaults are shown in orange, so a wrong value is noticed before paying
+  { const _vpEl = document.getElementById('vatPercent'), _dvEl = document.getElementById('discountValue');
+    if(_vpEl && _vpEl.classList) _vpEl.classList.toggle('attn', (+_vpEl.value || 0) !== (+state.settings.vatPercent || 0));
+    if(_dvEl && _dvEl.classList) _dvEl.classList.toggle('attn', (+_dvEl.value || 0) !== (+state.settings.defaultDiscount || 0)); }
   updatePointsBox(t);
   applyAutoFullPayment(t.total);
   setText('subtotal', fmt(t.subtotal));
@@ -1138,6 +1146,24 @@ async function openReceipt(){
   const customer = document.getElementById('posCustomer').value || 'Walk-in Customer';
   cart.forEach(x=>{ x.price = r2(x.price); x.disc = lineDisc(x); });   // cleaned once, so the saved sale can never hold a negative line
   const t = computeTotals(); // {subtotal, discountAmt, vatPercent, vatAmt, total}
+  // Quick review: only when VAT or a discount is used, and only if the owner has not switched it off in Settings.
+  // This is where a wrongly typed VAT % or discount is caught BEFORE the sale becomes part of the books.
+  if(state.settings.reviewBeforePay !== 'off'){
+    const _defVat = +state.settings.vatPercent || 0;
+    const _defBill = state.settings.defaultDiscount ? r2(+state.settings.defaultDiscount) : 0;
+    const _lineDisc = r2(cart.reduce((a,x)=>a+lineDisc(x), 0));
+    const _unusual = ((+t.vatPercent || 0) !== _defVat) || Math.abs((t.billDiscountAmt||0) - _defBill) > 0.004 || _lineDisc > 0 || (t.pointsDiscount||0) > 0;
+    if(_unusual){
+      const _lines = ['Customer: ' + customer, 'Subtotal: ' + fmt(t.subtotal)];
+      if(_lineDisc > 0) _lines.push('Item discounts: −' + fmt(_lineDisc));
+      if((t.billDiscountAmt||0) > 0) _lines.push('Bill discount: −' + fmt(t.billDiscountAmt));
+      if((t.pointsDiscount||0) > 0) _lines.push('Loyalty points (' + t.pointsUsed + '): −' + fmt(t.pointsDiscount));
+      _lines.push('VAT ' + (+t.vatPercent || 0) + '%: ' + fmt(t.vatAmt));
+      _lines.push('TOTAL: ' + fmt(t.total));
+      const _okReview = await showConfirmDialog(_lines.join('\n') + '\n\nIs the VAT / discount correct?', {icon:'🔎', title:'Check before payment', okLabel:'Yes, complete sale', cancelLabel:'No, go back'});
+      if(!_okReview) return;
+    }
+  }
   const p = getPaymentSplit(t.total); // {amounts:{cash,bkash,nagad,bank,card}, paid, due, overpaid}
   if(p.due > 0.005 && customer === 'Walk-in Customer'){ showAlertDialog('A sale on credit (due) needs a customer. Please choose or add the customer, or take the full payment.', {icon:'👤', title:'Customer needed'}); return; }
   if(!featureOn('ledger') && p.due > 0.005){ showAlertDialog('Please take the full payment. Credit (due) sales are turned off for this shop.', {icon:'💰'}); return; }
@@ -2832,6 +2858,8 @@ function fillSettingsForm(){
     const el = document.getElementById(id);
     if(el) el.value = s[map[id]] !== undefined ? s[map[id]] : (id==='settingVatPercent' || id==='settingDefaultDiscount' ? 0 : '');
   });
+  const _vb = document.getElementById('settingVoidBy'); if(_vb) _vb.value = s.voidBy === 'manager' ? 'manager' : 'owner';
+  const _rb = document.getElementById('settingReviewBeforePay'); if(_rb) _rb.value = s.reviewBeforePay === 'off' ? 'off' : 'on';
   const symEl = document.getElementById('settingCurrencySymbol');
   if(symEl) symEl.value = s.currencySymbol || '৳';
   const placeEl = document.getElementById('settingCurrencyPlacement');
@@ -2934,6 +2962,9 @@ function saveSettings(){
   state.settings.vatPercent = +document.getElementById('settingVatPercent').value || 0;
   { const _lp = (document.getElementById('settingLoyaltyPointValue') || {}).value;
     state.settings.loyaltyPointValue = (_lp === undefined || _lp === '') ? 1 : Math.max(0, parseFloat(_lp) || 0); }
+  { const _vb = document.getElementById('settingVoidBy'), _rb = document.getElementById('settingReviewBeforePay');
+    state.settings.voidBy = (_vb && _vb.value === 'manager') ? 'manager' : 'owner';
+    state.settings.reviewBeforePay = (_rb && _rb.value === 'off') ? 'off' : 'on'; }
   state.settings.ownerName = document.getElementById('settingOwnerName').value;
   state.settings.footerNote = document.getElementById('settingFooterNote').value;
   state.settings.storeCode = document.getElementById('settingStoreCode').value;
@@ -3813,6 +3844,7 @@ async function initAfterAuth(user){
   try{
     const emailEl = document.getElementById('loggedInEmail');
     if(emailEl) emailEl.textContent = user.email;
+    currentUserEmail = user.email || '';
     currentUid = user.uid;
 
     // Is this user staff at someone's shop? Check for an existing link first, then check invites
@@ -4642,6 +4674,7 @@ function closeCameraScanner(){
 }
 
 /* ===== Global barcode scanner listener (works when the POS screen is active) ===== */
+let currentUserEmail = '';
 let scanBuffer = '';
 let scanTimer = null;
 let _lastScanAt = 0;   // when a barcode was last scanned (openReceipt ignores a "Pay" press that arrives right after a scan)
@@ -6728,7 +6761,7 @@ function renderSalesHistory(reset){
   const all = (state.sales || []);
   const list = _histFiltered();
   _histShown = Math.min(list.length, _histShown + HIST_PAGE);
-  const canDel = (currentRole === 'Admin' && !isImpersonating);
+  const canDel = canVoidSales();
   const rows = list.slice(0, _histShown).map(x=>{
     const items = (x.items||[]).map(i=>`${escapeHtml(i.name)} ×${i.qty}`).join(', ');
     const paid = (typeof x.paid === 'object' && x.paid) ? Object.values(x.paid).reduce((a,v)=>a+(+v||0),0) : (+x.paid||0);
@@ -6743,7 +6776,7 @@ function renderSalesHistory(reset){
       <td class="${(x.due||0)>0?'danger':''}">${fmt(x.due||0)}</td>
       <td class="${hp.profit < 0 ? 'danger' : ''}">${fmt(hp.profit)}${(hp.missing || hp.estimated) ? ' <span title="' + (hp.missing ? 'An item was sold without a purchase price' : 'Old invoice: cost estimated') + '">⚠️</span>' : ''}</td>
       <td><span class="pill">${escapeHtml(x.payment||'')}</span></td>
-      <td>${canDel ? `<button class="link danger" onclick="deleteSaleHistory('${escapeJsAttr(x.invoice)}')">🗑 Delete</button>` : ''}</td>
+      <td>${canDel ? `<button class="link danger" onclick="voidSale('${escapeJsAttr(x.invoice)}')">↩ Void</button>` : ''}</td>
     </tr>`;
   }).join('');
   body.innerHTML = rows || '<tr><td colspan="10" class="sub" style="text-align:center;padding:24px 0">No sales history yet.</td></tr>';
@@ -6752,6 +6785,8 @@ function renderSalesHistory(reset){
     more.style.display = _histShown < list.length ? '' : 'none';
     more.textContent = 'Load more (' + (list.length - _histShown) + ' remaining)';
   }
+  { const vb = document.getElementById('historyVoidedBtn');
+    if(vb){ vb.style.display = canVoidSales() ? '' : 'none'; setText('voidedCount', (state.voidedSales||[]).length ? '(' + state.voidedSales.length + ')' : ''); } }
   setText('histCount', all.length);
   setText('histTotal', fmt(all.reduce((a,x)=>a+(+x.total||0),0)));
   setText('histItems', all.reduce((a,x)=>a+(x.items||[]).reduce((b,i)=>b+(+i.qty||0),0),0));
@@ -6778,20 +6813,35 @@ async function confirmShopPassword(){
   }
 }
 // একটি নির্দিষ্ট বিক্রির হিস্টরি ডিলিট (পাসওয়ার্ড লাগবে)
-async function deleteSaleHistory(invoice){
+// ===== VOID (cancel) a sale made by mistake =====
+// Everything the sale did is undone (stock back, customer totals / due / points, ledger and cash lines, reports), but a small
+// record stays in `voidedSales` with the reason and who did it — so nothing disappears without a trace.
+function canVoidSales(){
+  if(isImpersonating || !state) return false;
+  return currentRole === 'Admin' || (currentRole === 'Manager' && state.settings.voidBy === 'manager');
+}
+function voidSale(invoice){
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
-  if(currentRole !== 'Admin'){ showAlertDialog('Only the shop owner can delete history.', {icon:'🚫'}); return; }
+  if(!canVoidSales()){ showAlertDialog('Only the shop owner (or a manager, if the owner allowed it in Settings) can void a sale.', {icon:'🚫'}); return; }
+  const sale = (state.sales||[]).find(x=>x.invoice === invoice);
+  if(!sale) return;
+  openFormModal(`Void sale ${invoice} — ${fmt(sale.total||0)}`, [
+    {id:'reason', label:'Why is this sale wrong? (required — e.g. wrong VAT / wrong discount / wrong product)', type:'text', value:''}
+  ], (v)=>{
+    const reason = String(v.reason || '').trim();
+    if(reason.length < 3){ showAlertDialog('Please write the reason (at least 3 letters).'); return false; }
+    setTimeout(()=>finishVoidSale(invoice, reason), 0);
+  });
+}
+async function finishVoidSale(invoice, reason){
   const sale = (state.sales||[]).find(x=>x.invoice === invoice);
   if(!sale) return;
   const ok = await showConfirmDialog(
-    `Delete sale ${invoice} (${fmt(sale.total||0)}) and its accounts (cash entries, due ledger rows, returns)? The customer's totals, due and points will be adjusted. This cannot be undone.`,
-    {danger:true, icon:'🗑️', title:'Delete This Sale', okLabel:'Continue'});
+    `Void ${invoice} (${fmt(sale.total||0)})?\n\nThe sale will be removed from reports, the items go back to stock, and the customer's total, due and points are corrected. A record with your reason stays in the "Voided sales" list.`,
+    {danger:true, icon:'↩️', title:'Void This Sale', okLabel:'Continue'});
   if(!ok) return;
-  const restock = await showConfirmDialog(
-    `Put the items of this sale back into stock?\n\nChoose "Yes" if the sale was a mistake and the goods are still in the shop. Choose "No" if the goods really left (you are only cleaning old history).`,
-    {icon:'📦', title:'Restore Stock?', okLabel:'Yes, restore stock', cancelLabel:'No, keep stock as it is'});
   if(!(await confirmShopPassword())) return;
-  if(restock){ (sale.items||[]).forEach(it=>{ if(it && it.id) adjustStock(it.id, +it.qty || 0); }); }
+  (sale.items||[]).forEach(it=>{ if(it && it.id) adjustStock(it.id, +it.qty || 0); });   // the goods are in the correct re-sale, so stock comes back
   state.sales = state.sales.filter(x=>x !== sale);
   state.returns = (state.returns||[]).filter(r=>r.invoice !== invoice);
   state.ledger = (state.ledger||[]).filter(l=>l.invoice !== invoice);
@@ -6803,14 +6853,37 @@ async function deleteSaleHistory(invoice){
   if(cust){
     cust.totalPurchase = Math.max(0, (+cust.totalPurchase||0) - (+sale.total||0));
     cust.due = r2(Math.max(0, (+cust.due||0) - (+sale.due||0)));   // sale.due = what is still unpaid on this invoice
-    cust.points = Math.max(0, (+cust.points||0) + (+sale.pointsUsed||0) - Math.floor((+sale.total||0) / 100));   // used points come back, earned points go
+    cust.points = Math.max(0, (+cust.points||0) + (+sale.pointsUsed||0) - Math.floor((+sale.total||0) / 100));
   }
+  if(!Array.isArray(state.voidedSales)) state.voidedSales = [];
+  state.voidedSales.push({
+    id: uid(), invoice, customer: sale.customer || 'Walk-in Customer', date: sale.date || '', time: sale.time || '',
+    voidedDate: todayStr(), voidedTime: nowTime(), voidedBy: currentUserEmail || currentRole || '',
+    total: +sale.total || 0, due: +sale.due || 0,
+    items: (sale.items||[]).map(i=>({name:i.name, qty:i.qty, price:i.price})), reason
+  });
+  _lastSaleData = null;
   save();
-  logRegularAction('Sale History Deleted', 'Invoice: ' + invoice);
+  logRegularAction('Sale Voided', `Invoice: ${invoice}, Total: ${sale.total}, Reason: ${reason}`);
   renderAll();
   renderSalesHistory(true);
-  showToast('✅ Sale ' + invoice + ' deleted');
+  showToast('✅ Sale ' + invoice + ' voided');
 }
+function openVoidedList(){
+  const body = document.getElementById('voidedTableBody'); if(!body) return;
+  const list = (state.voidedSales||[]).slice().reverse();
+  body.innerHTML = list.length ? list.map(v=>`<tr>
+    <td>${escapeHtml(v.voidedDate||'')}<div class="sub">${escapeHtml(v.voidedTime||'')}</div></td>
+    <td><b>${escapeHtml(v.invoice||'')}</b><div class="sub">${escapeHtml(v.date||'')}</div></td>
+    <td>${escapeHtml(v.customer||'')}</td>
+    <td style="max-width:260px;white-space:normal">${(v.items||[]).map(i=>escapeHtml(i.name) + ' ×' + escapeHtml(String(i.qty))).join(', ') || '-'}</td>
+    <td><b>${fmt(v.total||0)}</b></td>
+    <td style="max-width:240px;white-space:normal">${escapeHtml(v.reason||'')}</td>
+    <td>${escapeHtml(v.voidedBy||'')}</td>
+  </tr>`).join('') : '<tr><td colspan="7" class="sub" style="text-align:center;padding:18px 0">No sale has been voided.</td></tr>';
+  document.getElementById('voidedModal').classList.add('show');
+}
+function closeVoidedList(){ const m = document.getElementById('voidedModal'); if(m) m.classList.remove('show'); }
 async function deleteAllSalesHistory(){
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
   if(currentRole !== 'Admin'){ showAlertDialog('Only the shop owner can delete the history.', {icon:'🚫'}); return; }
