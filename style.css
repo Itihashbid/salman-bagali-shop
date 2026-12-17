@@ -999,3 +999,20 @@ body.dark .chip{ background:#22302b; border-color:#2f4a40; }
 .disc-chip.on{background:var(--green);border-color:var(--green);color:#fff}
 .disc-chip.on:hover{background:var(--green2)}
 .attn{border-color:#e08a1e !important;background:#fff6e8 !important;box-shadow:0 0 0 2px #e08a1e33}
+
+/* ================= NOTHING MAY HIDE UNDER A PINNED ELEMENT (added) ================= */
+/* 1) POS cart: the Pay button has a 14px card-coloured "halo" (box-shadow) so lines scrolling under it are masked.
+      When the cart was scrolled to the end, that halo covered the last row (Due). A top margin bigger than the halo
+      keeps the last row fully visible. */
+#pos .cart .print{ margin-top:18px; }
+/* 2) Phones/tablets: the fixed bottom menu is ~56px tall — keep the stuck Pay button above it, not behind it. */
+@media(max-width:950px){
+  #pos .cart .print{ bottom:calc(72px + env(safe-area-inset-bottom,0px)); }
+}
+/* 3) Top banners (no internet / not saved yet) are fixed to the top. While one is showing, the whole page moves down by
+      its height instead of the banner covering the top bar. (--banner-h and .banner-on are set by syncBanners() in app.js) */
+body.banner-on main{ margin-top:var(--banner-h,0px); }
+@media(min-width:951px){
+  body.banner-on main{ height:calc(100vh - var(--banner-h,0px)); height:calc(100dvh - var(--banner-h,0px)); }
+  body.banner-on aside{ top:var(--banner-h,0px); height:calc(100vh - var(--banner-h,0px)); height:calc(100dvh - var(--banner-h,0px)); }
+}

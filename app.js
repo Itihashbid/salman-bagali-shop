@@ -325,16 +325,18 @@ function markUnsaved(){
   if(!b){
     b = document.createElement('div');
     b.id = 'unsavedBanner';
-    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#c0392b;color:#fff;padding:8px 12px;text-align:center;font-weight:700;font-size:13px';
+    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:199;box-sizing:border-box;background:#c0392b;color:#fff;padding:8px 12px;text-align:center;font-weight:700;font-size:13px';
     b.textContent = '⚠️ ডেটা সার্ভারে সেভ হয়নি — এই ট্যাব বন্ধ করবেন না। ইন্টারনেট এলে নিজে থেকেই আবার চেষ্টা হবে। (Not saved to the server yet — do not close this tab.)';
     document.body.appendChild(b);
   }
+  syncBanners();
   if(!_unsavedTimer) _unsavedTimer = setInterval(()=>{ if(_unsaved && navigator.onLine !== false) save(); }, 15000);
 }
 function markSaved(){
   _unsaved = false;
   const b = document.getElementById('unsavedBanner');
   if(b) b.remove();
+  syncBanners();
   if(_unsavedTimer){ clearInterval(_unsavedTimer); _unsavedTimer = null; }
 }
 window.addEventListener('beforeunload', e => { if(_unsaved){ e.preventDefault(); e.returnValue = ''; return ''; } });
@@ -3733,10 +3735,24 @@ function showLoginScreen(msg){
   if(resetMsg) resetMsg.style.display = 'none';
   if(resetErr) resetErr.style.display = 'none';
 }
-/* ---- Offline banner ---- */
+/* ---- Top banners (offline / not saved) ----
+   They are fixed to the top. syncBanners() stacks them one under the other and tells the page how much space they take,
+   so the page moves down instead of the banner hiding the top bar. */
+function syncBanners(){
+  try{
+    const off = document.getElementById('offlineBanner'), uns = document.getElementById('unsavedBanner');
+    let h = 0;
+    if(off && off.style.display === 'block'){ off.style.top = '0px'; h += Number(off.offsetHeight) || 0; }
+    if(uns){ uns.style.top = h + 'px'; h += Number(uns.offsetHeight) || 0; }
+    document.documentElement.style.setProperty('--banner-h', h + 'px');
+    if(document.body && document.body.classList) document.body.classList.toggle('banner-on', h > 0);
+  }catch(e){}
+}
+window.addEventListener('resize', syncBanners);
 function updateOnlineBanner(){
   const b = document.getElementById('offlineBanner');
   if(b) b.style.display = navigator.onLine ? 'none' : 'block';
+  syncBanners();
 }
 window.addEventListener('online', updateOnlineBanner);
 window.addEventListener('offline', updateOnlineBanner);
