@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.sheetjs.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com wss://*.googleapis.com; frame-src https://*.firebaseapp.com https://*.web.app; worker-src 'self' blob:; media-src 'self' blob: mediastream:; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="referrer" content="no-referrer">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#174d42">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SB POS">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" type="image/png" href="icon-192.png">
 <title>SB POS SYSTEM — Showroom POS System</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/quagga/0.12.1/quagga.min.js"></script>
@@ -15,7 +22,7 @@
 </head>
 <body>
 <div id="appLoading" class="app-loading show"><div class="app-loading-box"><div class="app-spinner"></div><div id="appLoadingText">Starting…</div><div id="appLoadingActions" style="display:none"><button class="btn primary" id="appLoadingRetryBtn" onclick="retryAuthInit()">Retry</button> <button class="btn soft" onclick="location.reload()">Reload page</button> <button class="btn soft" onclick="doLogout()">Logout</button></div></div></div>
-<div id="offlineBanner" class="offline-banner" style="display:none">⚠️ No internet connection — changes cannot be saved until you are back online.</div>
+<div id="offlineBanner" class="offline-banner" style="display:none">📴 ইন্টারনেট নেই — অফলাইন মোডে কাজ চলছে। আপনার সব কাজ এই ডিভাইসে সেভ হচ্ছে, ইন্টারনেট এলে নিজে থেকে আপলোড হবে। (No internet — everything is saved on this device and uploads automatically later.)</div>
 <div class="modal show" id="loginModal" style="z-index:50">
  <div class="receiptWrap" style="width:340px;max-width:90vw">
   <h2 style="margin:0 0 14px;font-size:18px">🔒 Login — SB POS SYSTEM</h2>
@@ -89,7 +96,7 @@
 </aside>
 <main>
 <div id="planBanner" class="plan-banner" style="display:none"></div>
-<header class="top"><div><h1 id="pageTitle">WELCOME</h1><p id="currentDateHeader">SB POS SYSTEM · Friday, 28 August 2026</p></div><div class="user"><button class="btn soft bell-btn" id="adminBellBtn" onclick="toggleAdminNotifDrawer()" title="Notifications" style="display:none">🔔<span class="bell-badge" id="adminBellBadge" style="display:none">0</span></button><button class="btn soft" onclick="toggleDarkMode()" title="Dark Mode" style="margin-right:10px">🌙</button><button class="btn soft" onclick="exitImpersonation()" style="display:none; margin-right:10px;" id="adminBackBtn">← Exit Shop View</button><span class="sub" id="loggedInEmail" style="display:none">Admin</span><button class="avatar" id="avatarBtn" onclick="toggleProfileMenu()" style="border:0;cursor:pointer;font:inherit;padding:0">SC</button></div></header>
+<header class="top"><div><h1 id="pageTitle">WELCOME</h1><p id="currentDateHeader">SB POS SYSTEM · Friday, 28 August 2026</p></div><div class="user"><button class="btn soft bell-btn" id="adminBellBtn" onclick="toggleAdminNotifDrawer()" title="Notifications" style="display:none">🔔<span class="bell-badge" id="adminBellBadge" style="display:none">0</span></button><button class="btn soft" id="installAppBtn" onclick="installApp()" title="Install this software as an app" style="display:none;margin-right:10px">📲 Install app</button><button class="btn soft" onclick="toggleDarkMode()" title="Dark Mode" style="margin-right:10px">🌙</button><button class="btn soft" onclick="exitImpersonation()" style="display:none; margin-right:10px;" id="adminBackBtn">← Exit Shop View</button><span class="sub" id="loggedInEmail" style="display:none">Admin</span><button class="avatar" id="avatarBtn" onclick="toggleProfileMenu()" style="border:0;cursor:pointer;font:inherit;padding:0">SC</button></div></header>
 
 <section id="dashboard" class="screen active">
  <div class="cards">
@@ -173,15 +180,15 @@
  </div>
 </section>
 
-<section id="customers" class="screen"><div class="panel"><div class="head"><h2>Customers</h2><button class="btn primary" onclick="openAddCustomer()">＋ New Customer</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Customer</th><th>Mobile</th><th>Address</th><th>Total Purchase</th><th>Due</th><th>Last Purchase</th><th>⭐ Points</th><th>Actions</th></tr></thead><tbody id="customersTableBody"></tbody></table></div></div></section>
+<section id="customers" class="screen"><div class="panel"><div class="head"><h2>Customers</h2><button class="btn primary" onclick="openAddCustomer()">＋ New Customer</button></div><div class="toolbar" style="flex:none"><input class="search" id="customerSearch" oninput="applyRowFilter('customerSearch','customersTableBody')" placeholder="🔍 Search customer name, phone or address"></div><div class="tablewrap"><table class="table"><thead><tr><th>Customer</th><th>Mobile</th><th>Address</th><th>Total Purchase</th><th>Due</th><th>Last Purchase</th><th>⭐ Points</th><th>Actions</th></tr></thead><tbody id="customersTableBody"></tbody></table></div></div></section>
 
-<section id="ledger" class="screen"><div class="grid"><div class="panel"><div class="head"><h2>Customer Due Ledger</h2><button class="btn primary" onclick="openReceivePayment()">＋ Receive Payment</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Customer</th><th>Invoice</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody id="ledgerTableBody"></tbody></table></div></div><div class="panel"><div class="head"><h2>Total Outstanding</h2></div><div class="num danger" id="totalOutstanding">৳0</div><div class="sub" id="outstandingCount">Across 0 customers</div></div></div></section>
+<section id="ledger" class="screen"><div class="grid"><div class="panel"><div class="head"><h2>Customer Due Ledger</h2><button class="btn primary" onclick="openReceivePayment()">＋ Receive Payment</button></div><div class="toolbar" style="flex:none"><input class="search" id="ledgerSearch" oninput="applyRowFilter('ledgerSearch','ledgerTableBody')" placeholder="🔍 Search customer name, invoice or date"></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Customer</th><th>Invoice</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody id="ledgerTableBody"></tbody></table></div></div><div class="panel"><div class="head"><h2>Total Outstanding</h2></div><div class="num danger" id="totalOutstanding">৳0</div><div class="sub" id="outstandingCount">Across 0 customers</div></div></div></section>
 
 <section id="cash" class="screen"><div class="cards"><div class="card"><div class="label">Opening Cash</div><div class="num" id="statOpeningCash">৳0</div><button class="link" style="margin-top:4px" onclick="openSetOpeningCash()">✏️ Set opening cash</button></div><div class="card"><div class="label">Cash In</div><div class="num" id="statCashIn">৳0</div></div><div class="card"><div class="label">Cash Out</div><div class="num" id="statCashOut">৳0</div></div><div class="card"><div class="label">Expected Closing</div><div class="num" id="statClosingCash">৳0</div></div></div><div class="panel" style="margin-top:15px"><div class="head"><h2>Today's Cash Flow</h2><button class="btn primary" onclick="openAddExpense()">＋ Add Expense</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Time</th><th>Description</th><th>Type</th><th>Amount</th></tr></thead><tbody id="cashTableBody"></tbody></table></div></div></section>
 
 <section id="purchases" class="screen">
-<div class="panel"><div class="head"><h2>Purchase / Stock In</h2><button class="btn primary" onclick="openNewPurchase()">＋ New Purchase</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Supplier</th><th>Invoice</th><th>Items</th><th>Total</th><th>Paid</th><th>Due</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody id="purchasesTableBody"></tbody></table></div></div>
-<div class="panel" style="margin-top:15px"><div class="head"><h2>Suppliers <span id="suppliersTotalDue" class="sub" style="font-weight:600"></span></h2><button class="btn primary" onclick="openAddSupplier()">＋ Add Supplier</button></div><div class="tablewrap"><table class="table"><thead><tr><th>Supplier Name</th><th>Phone</th><th>Address</th><th>Payable (Due)</th><th>Actions</th></tr></thead><tbody id="suppliersTableBody"></tbody></table></div></div>
+<div class="panel"><div class="head"><h2>Purchase / Stock In</h2><button class="btn primary" onclick="openNewPurchase()">＋ New Purchase</button></div><div class="toolbar" style="flex:none"><input class="search" id="purchaseSearch" oninput="applyRowFilter('purchaseSearch','purchasesTableBody')" placeholder="🔍 Search supplier, product, invoice or date"></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Supplier</th><th>Invoice</th><th>Items</th><th>Total</th><th>Paid</th><th>Due</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody id="purchasesTableBody"></tbody></table></div></div>
+<div class="panel" style="margin-top:15px"><div class="head"><h2>Suppliers <span id="suppliersTotalDue" class="sub" style="font-weight:600"></span></h2><button class="btn primary" onclick="openAddSupplier()">＋ Add Supplier</button></div><div class="toolbar" style="flex:none"><input class="search" id="supplierSearch" oninput="applyRowFilter('supplierSearch','suppliersTableBody')" placeholder="🔍 Search supplier name, phone or address"></div><div class="tablewrap"><table class="table"><thead><tr><th>Supplier Name</th><th>Phone</th><th>Address</th><th>Payable (Due)</th><th>Actions</th></tr></thead><tbody id="suppliersTableBody"></tbody></table></div></div>
 <div class="panel" style="margin-top:15px"><div class="head"><h2>Purchase Return History</h2></div><div class="tablewrap"><table class="table"><thead><tr><th>Date</th><th>Invoice</th><th>Supplier</th><th>Product</th><th>Qty</th><th>Amount</th></tr></thead><tbody id="purchaseReturnsTableBody"></tbody></table></div></div>
 </section>
 
@@ -236,7 +243,7 @@
 <div class="head"><h2>🧾 Invoice & POS Settings</h2></div>
 <div class="formgrid">
  <div class="field"><label>Invoice Prefix</label><input id="settingInvoicePrefix" placeholder="INV-" value="INV-"></div>
- <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div><div class="field"><label>Loyalty point value (৳ per point, 0 = points cannot be used)</label><input id="settingLoyaltyPointValue" type="number" min="0" step="0.01" placeholder="1"></div><div class="field"><label>Who can void (cancel) a wrong sale?</label><select id="settingVoidBy" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"><option value="owner">Owner only (recommended)</option><option value="manager">Owner and Manager</option></select></div><div class="field"><label>Quick review before payment when VAT / discount is used</label><select id="settingReviewBeforePay" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"><option value="on">On (recommended)</option><option value="off">Off</option></select></div>
+ <div class="field"><label>Default Discount (%)</label><input id="settingDefaultDiscount" type="number" min="0" step="0.5" value="0"></div><div class="field"><label>Loyalty point value (৳ per point, 0 = points cannot be used)</label><input id="settingLoyaltyPointValue" type="number" min="0" step="0.01" placeholder="1"></div><div class="field"><label>Who can void (cancel) a wrong sale?</label><select id="settingVoidBy" style="padding:11px;border:1px solid var(--line);border-radius:9px;background:#fff"><option value="owner">Owner only (recommended)</option><option value="manager">Owner and Manager</option></select></div>
  <div class="field"><label>Currency Symbol</label>
   <select id="settingCurrencySymbol">
    <option value="৳">৳ (BDT)</option>
@@ -337,6 +344,7 @@
   <div id="expenseLedgerList" style="display:grid; gap:15px;"></div>
  </div>
 </section>
+<div class="modal" id="customerDetailModal"><div class="receiptWrap" style="width:900px;max-width:96vw;max-height:92vh;overflow:auto"><div id="customerDetailBody"></div><div style="margin-top:14px;text-align:right"><button class="btn" onclick="closeCustomerDetail()">Close</button></div></div></div>
 <div class="modal" id="voidedModal"><div class="receiptWrap" style="width:820px;max-width:95vw;max-height:85vh;overflow:auto"><h2 style="margin:0 0 4px">🚫 Voided Sales</h2><div class="sub" style="margin-bottom:10px">Sales that were cancelled because of a mistake. They are <b>not</b> counted in reports, stock or customer accounts. This list is the audit record: who cancelled, when and why.</div><div style="overflow:auto"><table><thead><tr><th>Voided on</th><th>Invoice</th><th>Customer</th><th>Items</th><th>Total</th><th>Reason</th><th>By</th></tr></thead><tbody id="voidedTableBody"></tbody></table></div><div style="margin-top:12px;text-align:right"><button class="btn" onclick="closeVoidedList()">Close</button></div></div></div>
 <section id="history" class="screen">
  <div class="panel">

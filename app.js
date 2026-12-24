@@ -66,7 +66,7 @@ function sanitizeState(s){
     if(Array.isArray(o)){
       for(let i=0;i<o.length;i++){
         const v = o[i];
-        if(typeof v === 'string') o[i] = v.replace(/</g,'＜').replace(/>/g,'＞');
+        if(typeof v === 'string'){ if(v.indexOf('<') !== -1 || v.indexOf('>') !== -1) o[i] = v.replace(/</g,'＜').replace(/>/g,'＞'); }
         else clean(v, depth+1);
       }
       return;
@@ -74,7 +74,7 @@ function sanitizeState(s){
     Object.keys(o).forEach(k=>{
       if(BAD[k]){ delete o[k]; return; }
       const v = o[k];
-      if(typeof v === 'string') o[k] = v.replace(/</g,'＜').replace(/>/g,'＞');
+      if(typeof v === 'string'){ if(v.indexOf('<') !== -1 || v.indexOf('>') !== -1) o[k] = v.replace(/</g,'＜').replace(/>/g,'＞'); }
       else clean(v, depth+1);
     });
   };
@@ -315,22 +315,81 @@ let currentPermissions = null; // null = Admin/full access, or an array of allow
 let isImpersonating = false;
 let originalShopId = null;
 let _sizeAlertShownAt = 0;
+// ===== OFFLINE-FIRST: the shop is also kept on this device =====
+// After the first login (needs internet) everything works without internet: every change is written to this device first
+// (IndexedDB) and uploaded when the internet is there. If the software is closed before the upload, the work is still on the
+// device and is merged with the server's data (safely, 3-way) the next time it opens.
+let _localOK = true;          // false only if this browser cannot store data locally (then closing the tab is risky)
+let _persistTimer = null;
+let _netDown = false;         // the last upload failed / no internet — do not make every save wait for a network timeout
+let _localDirty = false;      // changes exist that the server does not have yet
+let _offlineStart = false;    // the software was opened without internet
+function idbOpen(){
+  return new Promise((resolve, reject)=>{
+    if(typeof indexedDB === 'undefined' || !indexedDB){ reject(new Error('IndexedDB not available')); return; }
+    const r = indexedDB.open('sbpos', 1);
+    r.onupgradeneeded = () => { try{ r.result.createObjectStore('kv'); }catch(e){} };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error || new Error('IndexedDB open failed'));
+  });
+}
+function idbReq(mode, fn){
+  return idbOpen().then(db => new Promise((resolve, reject)=>{
+    const tx = db.transaction('kv', mode);
+    const req = fn(tx.objectStore('kv'));
+    tx.oncomplete = () => resolve(req && req.result);
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+  }));
+}
+function idbGet(key){ return idbReq('readonly', st => st.get(key)); }
+function idbSet(key, val){ return idbReq('readwrite', st => st.put(val, key)); }
+function idbDel(key){ return idbReq('readwrite', st => st.delete(key)); }
+function withTimeout(promise, ms){
+  return new Promise((resolve, reject)=>{
+    const t = setTimeout(()=>reject(Object.assign(new Error('timeout'), {code:'deadline-exceeded'})), ms);
+    promise.then(v=>{ clearTimeout(t); resolve(v); }, e=>{ clearTimeout(t); reject(e); });
+  });
+}
+function isNetworkError(e){
+  const c = (e && e.code) || '', m = String((e && e.message) || '');
+  return (typeof navigator !== 'undefined' && navigator.onLine === false)
+    || ['unavailable','deadline-exceeded','auth/network-request-failed','failed-precondition','cancelled'].indexOf(c) !== -1
+    || /offline|network|timeout|Failed to fetch|Could not reach/i.test(m);
+}
+function persistLocalNow(){
+  if(!currentShopId || isImpersonating || !state || !window.Firebase) return Promise.resolve(false);
+  const snap = window.Firebase.getBaseSnapshot ? window.Firebase.getBaseSnapshot() : null;
+  return idbSet('shop:' + currentShopId, { v:1, shopId:currentShopId, uid:currentUid, state, base:snap, dirty:_localDirty, savedAt:Date.now() })
+    .then(()=>{ _localOK = true; return true; })
+    .catch(e=>{ _localOK = false; console.warn('Saving on this device failed', e); return false; });
+}
+function persistLocalSoon(urgent){
+  if(urgent){ clearTimeout(_persistTimer); _persistTimer = null; return persistLocalNow(); }
+  if(!_persistTimer) _persistTimer = setTimeout(()=>{ _persistTimer = null; persistLocalNow(); }, 250);
+  return Promise.resolve(true);
+}
+window.addEventListener('pagehide', () => { if(_persistTimer){ clearTimeout(_persistTimer); _persistTimer = null; persistLocalNow(); } });
+
 // ===== UNSAVED-DATA PROTECTION =====
-// If a save fails (no internet) the sale / change exists only in this browser tab. We keep a red banner on screen, retry
-// every 15 seconds, and warn before the tab is closed.
+// While there is no internet (or an upload failed) a bar tells the cashier that everything is safe on this device and will upload
+// by itself. The software retries every 15 seconds and immediately when the internet returns.
 let _unsaved = false, _unsavedTimer = null;
 function markUnsaved(){
-  _unsaved = true;
+  _unsaved = true; _localDirty = true;
+  const offlineNow = (typeof navigator !== 'undefined' && navigator.onLine === false);
   let b = document.getElementById('unsavedBanner');
-  if(!b){
+  if(!offlineNow && !b){   // when the browser is offline the red "no internet" bar already says it — only show this one if online but upload failing
     b = document.createElement('div');
     b.id = 'unsavedBanner';
-    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:199;box-sizing:border-box;background:#c0392b;color:#fff;padding:8px 12px;text-align:center;font-weight:700;font-size:13px';
-    b.textContent = '⚠️ ডেটা সার্ভারে সেভ হয়নি — এই ট্যাব বন্ধ করবেন না। ইন্টারনেট এলে নিজে থেকেই আবার চেষ্টা হবে। (Not saved to the server yet — do not close this tab.)';
+    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:199;box-sizing:border-box;background:#c77b1a;color:#fff;padding:8px 12px;text-align:center;font-weight:700;font-size:13px';
+    b.textContent = _localOK
+      ? '⏳ আপনার কাজ এই ডিভাইসে সেভ আছে, সার্ভারে আপলোড হচ্ছে… (Saved on this device — uploading to the server.)'
+      : '⚠️ ডেটা সার্ভারে সেভ হয়নি এবং এই ডিভাইসেও রাখা যায়নি — ট্যাব বন্ধ করবেন না। (Not saved yet — do not close this tab.)';
     document.body.appendChild(b);
   }
+  if(offlineNow && b) b.remove();
   syncBanners();
-  if(!_unsavedTimer) _unsavedTimer = setInterval(()=>{ if(_unsaved && navigator.onLine !== false) save(); }, 15000);
+  if(!_unsavedTimer) _unsavedTimer = setInterval(()=>{ if(_unsaved && navigator.onLine !== false){ _netDown = false; save(); } }, 15000);
 }
 function markSaved(){
   _unsaved = false;
@@ -339,8 +398,33 @@ function markSaved(){
   syncBanners();
   if(_unsavedTimer){ clearInterval(_unsavedTimer); _unsavedTimer = null; }
 }
-window.addEventListener('beforeunload', e => { if(_unsaved){ e.preventDefault(); e.returnValue = ''; return ''; } });
-window.addEventListener('online', () => { if(_unsaved) save(); });
+window.addEventListener('beforeunload', e => { if(_unsaved && !_localOK){ e.preventDefault(); e.returnValue = ''; return ''; } });
+window.addEventListener('online', () => { onBackOnline(); });
+
+// internet is back: upload what was done offline (merged with other devices' work), then go live again
+async function onBackOnline(){
+  try{
+    _netDown = false;
+    if(typeof updateOnlineBanner === 'function') updateOnlineBanner();
+    flushPendingLogs();
+    if(!currentShopId || isImpersonating || !window.Firebase) return;
+    if(_offlineStart && !unsubscribeState){
+      if(_localDirty){
+        const r = await save();                       // 3-way merge with the server's data, using the base kept on the device
+        if(!r || !r.ok) return;
+      } else {
+        const remote = await withTimeout(window.Firebase.loadState(currentShopId), 15000);
+        if(remote){ isRemoteUpdate = true; state = remote; hydrateStateDefaults(state); renderAll(); isRemoteUpdate = false; persistLocalSoon(true); }
+      }
+      _offlineStart = false;
+      startStateWatcher();
+      loadAppPolicy();
+    } else if(_unsaved || _localDirty){
+      await save();
+    }
+    refillInvoicePool();
+  }catch(e){ console.warn('Back-online sync failed, will retry', e); }
+}
 
 function save(){
   const skipped = { ok:false, skipped:true };
@@ -349,13 +433,21 @@ function save(){
   if(readOnlyMode){ showToast('View-only: your plan has expired. Please renew.', 'error'); return Promise.resolve(skipped); }
   if(!window.Firebase) return Promise.resolve(skipped);
 
+  // 1) the change is written to THIS device first, so it is safe even if the internet is gone or the window is closed
+  // (with internet: a quarter of a second later, so the receipt prints first; without internet: right now, nothing else will save it)
+  _localDirty = true;
+  persistLocalSoon(_netDown || navigator.onLine === false);
+  // 2) no internet (or the last upload just failed): do not wait for a network timeout — the retry timer / "online" event uploads it
+  if(_netDown || navigator.onLine === false){ markUnsaved(); return Promise.resolve({ ok:false, offline:true }); }
+
   // [ফিক্স #3] সেভের সময় লাইভ state নেওয়া হয়; অন্য ডিভাইসের পরিবর্তন থাকলে সার্ভার-সাইডে merge হয়, overwrite নয়
-  return window.Firebase.saveState(currentShopId, () => state).then(res => {
+  return withTimeout(window.Firebase.saveState(currentShopId, () => state), 25000).then(res => {
     if(!res.ok){
-      showToast('⚠️ ডেটা সেভ হয়নি! ইন্টারনেট চেক করুন।', 'error');
+      _netDown = true; _localDirty = true;
       markUnsaved();
       return res;
     }
+    _netDown = false; _localDirty = false;
     markSaved();
     if(res.conflict){
       if(res.merged){
@@ -379,9 +471,11 @@ function save(){
         showToast('⚠️ ডেটা সাইজ বড় হচ্ছে (' + kb + 'KB)। Backup JSON নিয়ে রাখুন।', 'warning');
       }
     }
+    persistLocalSoon();
     return res;
   }).catch(err => {
     console.error('save failed', err);
+    _netDown = true; _localDirty = true;
     markUnsaved();
     return { ok:false, error:err };
   });
@@ -502,7 +596,12 @@ function show(id, el){
       if (searchBox) searchBox.focus();
     }, 100);
   }
-  if(id==='barcodePrint') renderBarcodePrintScreen();
+  if(id==='barcodePrint'){
+    // every visit starts with a clean list (nothing ticked) — except when the Products screen just pre-selected products
+    if(_labelKeepPreselect){ _labelKeepPreselect = false; }
+    else { labelSelection = {}; labelQtyDraft = {}; const _ls = document.getElementById('labelProductSearch'); if(_ls) _ls.value = ''; }
+    renderBarcodePrintScreen();
+  }
   if(id==='settings'){ renderUsersList(); renderPaymentMethodsList(); renderTaxRatesList(); renderOffersList(); }
   if(id==='admin') renderAdminPanel();
   if(id==='expense') renderExpenseLedger();
@@ -1130,8 +1229,18 @@ function handleScanEnter(e){
     filterProducts();
     box.focus(); // আবার ফোকাস ফিরিয়ে আনা হচ্ছে
   } else {
-    showAlertDialog('No product found for this barcode/SKU: ' + code, {icon:'🔍'});
-    box.value = '';
+    // Not a barcode/SKU: treat it as a normal search. The list is filtered (kept on screen, nothing is cleared); when exactly
+    // one product matches it is added to the cart, like a scan.
+    const q = code.toLowerCase();
+    const hits = getSellableItems().filter(x => String(x.name||'').toLowerCase().includes(q) || String(x.sku||'').toLowerCase().includes(q) || String(x.variationValue||'').toLowerCase().includes(q));
+    filterProducts();
+    if(hits.length === 1){
+      _lastScanAt = Date.now();
+      addToCart(hits[0].key);
+      box.value = ''; filterProducts();
+    } else if(hits.length === 0){
+      showToast('No product found for "' + code + '"', 'warning');
+    }
     box.focus();
   }
 }
@@ -1148,24 +1257,6 @@ async function openReceipt(){
   const customer = document.getElementById('posCustomer').value || 'Walk-in Customer';
   cart.forEach(x=>{ x.price = r2(x.price); x.disc = lineDisc(x); });   // cleaned once, so the saved sale can never hold a negative line
   const t = computeTotals(); // {subtotal, discountAmt, vatPercent, vatAmt, total}
-  // Quick review: only when VAT or a discount is used, and only if the owner has not switched it off in Settings.
-  // This is where a wrongly typed VAT % or discount is caught BEFORE the sale becomes part of the books.
-  if(state.settings.reviewBeforePay !== 'off'){
-    const _defVat = +state.settings.vatPercent || 0;
-    const _defBill = state.settings.defaultDiscount ? r2(+state.settings.defaultDiscount) : 0;
-    const _lineDisc = r2(cart.reduce((a,x)=>a+lineDisc(x), 0));
-    const _unusual = ((+t.vatPercent || 0) !== _defVat) || Math.abs((t.billDiscountAmt||0) - _defBill) > 0.004 || _lineDisc > 0 || (t.pointsDiscount||0) > 0;
-    if(_unusual){
-      const _lines = ['Customer: ' + customer, 'Subtotal: ' + fmt(t.subtotal)];
-      if(_lineDisc > 0) _lines.push('Item discounts: −' + fmt(_lineDisc));
-      if((t.billDiscountAmt||0) > 0) _lines.push('Bill discount: −' + fmt(t.billDiscountAmt));
-      if((t.pointsDiscount||0) > 0) _lines.push('Loyalty points (' + t.pointsUsed + '): −' + fmt(t.pointsDiscount));
-      _lines.push('VAT ' + (+t.vatPercent || 0) + '%: ' + fmt(t.vatAmt));
-      _lines.push('TOTAL: ' + fmt(t.total));
-      const _okReview = await showConfirmDialog(_lines.join('\n') + '\n\nIs the VAT / discount correct?', {icon:'🔎', title:'Check before payment', okLabel:'Yes, complete sale', cancelLabel:'No, go back'});
-      if(!_okReview) return;
-    }
-  }
   const p = getPaymentSplit(t.total); // {amounts:{cash,bkash,nagad,bank,card}, paid, due, overpaid}
   if(p.due > 0.005 && customer === 'Walk-in Customer'){ showAlertDialog('A sale on credit (due) needs a customer. Please choose or add the customer, or take the full payment.', {icon:'👤', title:'Customer needed'}); return; }
   if(!featureOn('ledger') && p.due > 0.005){ showAlertDialog('Please take the full payment. Credit (due) sales are turned off for this shop.', {icon:'💰'}); return; }
@@ -1361,11 +1452,35 @@ function updatePOSGridStock(keys){
 let _invoicePool = [];
 let _invoicePoolShop = null;
 let _invoiceRefilling = null;
-const INVOICE_BLOCK = 3;
+const INVOICE_BLOCK = 50;       // numbers reserved from the server at a time
+const INVOICE_REFILL_AT = 10;   // top up in the background when this few are left
+// The unused numbers are remembered on this device, so closing/reopening the software wastes none (no gaps in the numbering).
+function _poolKey(shop){ return 'sbpos_invpool_' + shop; }
+function _loadStoredPool(shop){
+  try{
+    const arr = JSON.parse(localStorage.getItem(_poolKey(shop)) || '[]');
+    return Array.isArray(arr) ? arr.filter(n => Number.isInteger(n) && n > 0) : [];
+  }catch(e){ return []; }
+}
+function _storePool(){
+  try{ if(_invoicePoolShop) localStorage.setItem(_poolKey(_invoicePoolShop), JSON.stringify(_invoicePool)); }catch(e){}
+}
+function _usedInvoice(n){
+  const inv = (state.settings.invoicePrefix || '') + n;
+  return (state.sales || []).some(x => x.invoice === inv) || (state.voidedSales || []).some(x => x.invoice === inv);
+}
+function _ensurePoolShop(){
+  if(_invoicePoolShop !== currentShopId){
+    _invoicePoolShop = currentShopId;
+    _invoicePool = _loadStoredPool(currentShopId).filter(n => !_usedInvoice(n));
+  }
+}
 function refillInvoicePool(){
   if(_invoiceRefilling) return _invoiceRefilling;
   const shop = currentShopId;
   if(!shop || !window.Firebase) return Promise.resolve();
+  if(typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve();   // offline: use what is already reserved
+  _ensurePoolShop();
   _invoiceRefilling = (async ()=>{
     let start, count = INVOICE_BLOCK;
     try{
@@ -1378,18 +1493,32 @@ function refillInvoicePool(){
       } else { throw e; }
     }
     if(shop !== currentShopId) return;       // এর মধ্যে দোকান বদলে গেছে — এই নম্বরগুলো ব্যবহার হবে না
-    if(_invoicePoolShop !== shop){ _invoicePool = []; _invoicePoolShop = shop; }
+    _ensurePoolShop();
     for(let i=0;i<count;i++) _invoicePool.push(start+i);
+    _storePool();
     state.invoiceCounter = Math.max(state.invoiceCounter || 1, start + count);
   })().catch(e=>{ console.warn('Invoice pool refill failed', e); }).finally(()=>{ _invoiceRefilling = null; });
   return _invoiceRefilling;
 }
+// Last resort (no internet AND the reserved numbers are used up): continue after the highest invoice number this shop knows.
+function fallbackInvoiceNumber(){
+  const prefix = String(state.settings.invoicePrefix || '');
+  let max = Math.max(0, (+state.invoiceCounter || 1) - 1);
+  [(state.sales || []), (state.voidedSales || [])].forEach(list => list.forEach(x=>{
+    const inv = String(x && x.invoice || '');
+    if(inv.indexOf(prefix) === 0){ const n = parseInt(inv.slice(prefix.length), 10); if(isFinite(n) && n > max) max = n; }
+  }));
+  const n = max + 1;
+  state.invoiceCounter = Math.max(+state.invoiceCounter || 1, n + 1);
+  return n;
+}
 async function takeInvoiceNumber(){
-  if(_invoicePoolShop !== currentShopId){ _invoicePool = []; _invoicePoolShop = currentShopId; }
-  if(!_invoicePool.length) await refillInvoicePool();   // পুল খালি থাকলে একবার অপেক্ষা করতেই হবে
-  if(!_invoicePool.length) throw new Error('No invoice number available');
-  const n = _invoicePool.shift();
-  if(_invoicePool.length <= 1) refillInvoicePool();     // পরের বিক্রির জন্য ব্যাকগ্রাউন্ডে আগে থেকে নিয়ে রাখা
+  _ensurePoolShop();
+  if(!_invoicePool.length) await refillInvoicePool();   // normally never waits: the pool is topped up in the background
+  let n;
+  if(_invoicePool.length){ n = _invoicePool.shift(); _storePool(); }
+  else n = fallbackInvoiceNumber();
+  if(_invoicePool.length <= INVOICE_REFILL_AT) refillInvoicePool();
   return n;
 }
 function closeReceipt(){ document.getElementById('receiptModal').classList.remove('show'); focusScanBox(); }
@@ -1980,40 +2109,114 @@ async function deleteProduct(id){
 }
 
 /* ===================== CUSTOMERS ===================== */
+/* ===================== CUSTOMER DETAIL ===================== */
+// Click a customer (anywhere on the row) to see everything: totals, due, points, every invoice by date with each product
+// separately, returns, payments received and the ledger.
+function openCustomerDetail(id){
+  const c = state.customers.find(x=>x.id === id);
+  const body = document.getElementById('customerDetailBody');
+  if(!c || !body) return;
+  const sales = (state.sales||[]).filter(s=>s.customer === c.name);
+  const returns = (state.returns||[]);
+  const ledger = (state.ledger||[]).filter(l=>l.customer === c.name);
+  const payments = ledger.filter(l=>l.invoice === 'Payment');
+  const invCount = sales.length;
+  const lastDate = sales.length ? sales[sales.length-1].date : '-';
+  const firstDate = sales.length ? sales[0].date : '-';
+  // group invoices by date, newest first
+  const byDate = [];
+  sales.slice().reverse().forEach(s=>{
+    let g = byDate.find(x=>x.date === s.date);
+    if(!g){ g = {date:s.date, list:[]}; byDate.push(g); }
+    g.list.push(s);
+  });
+  const daysHtml = byDate.length ? byDate.map(g=>{
+    const dayTotal = r2(g.list.reduce((a,s)=>a+(+s.total||0),0));
+    const invs = g.list.map(s=>{
+      const rets = returns.filter(r=>r.invoice === s.invoice);
+      const itemsHtml = (s.items||[]).map(i=>{
+        const line = r2((+i.price||0)*(+i.qty||0) - (+i.disc||0));
+        return `<tr><td>${escapeHtml(i.name)}</td><td>${escapeHtml(String(i.qty))}</td><td>${fmt(+i.price||0)}</td><td>${(+i.disc||0) > 0 ? '−' + fmt(+i.disc) : '-'}</td><td><b>${fmt(line)}</b></td></tr>`;
+      }).join('');
+      return `<div class="cd-inv">
+        <div class="top"><span><b>${escapeHtml(s.invoice)}</b> · ${escapeHtml(s.time||'')}</span>
+          <span>Total <b>${fmt(+s.total||0)}</b> · Paid ${fmt(r2((+s.total||0)-(+s.due||0)))} · Due <b class="${(+s.due||0)>0?'danger':''}">${fmt(+s.due||0)}</b> · ${escapeHtml(s.payment||'')}</span></div>
+        <table><thead><tr><th>Product</th><th>Qty</th><th>Price</th><th>Discount</th><th>Amount</th></tr></thead><tbody>${itemsHtml || '<tr><td colspan="5" class="sub">All items of this invoice were returned</td></tr>'}</tbody></table>
+        ${(+s.vat||0) > 0 || (+s.discount||0) > 0 ? `<div class="sub" style="margin-top:4px">${(+s.discount||0) > 0 ? 'Bill discount −' + fmt(+s.discount) + ' ' : ''}${(+s.vat||0) > 0 ? '· VAT ' + fmt(+s.vat) : ''}</div>` : ''}
+        ${rets.map(r=>`<div class="cd-ret">↩ Returned on ${escapeHtml(r.date)}: ${escapeHtml(r.product)} × ${escapeHtml(String(r.qty))} (${fmt(+r.amount||0)})</div>`).join('')}
+      </div>`;
+    }).join('');
+    return `<div class="cd-day"><div class="dh"><span>📅 ${escapeHtml(g.date)}</span><span>${g.list.length} invoice(s) · ${fmt(dayTotal)}</span></div>${invs}</div>`;
+  }).join('') : '<div class="sub" style="padding:14px 0">This customer has not bought anything yet.</div>';
+  const payHtml = payments.length ? `<table class="table" style="margin-top:6px"><thead><tr><th>Date</th><th>Amount received</th><th>Due after</th></tr></thead><tbody>${payments.slice().reverse().map(p=>`<tr><td>${escapeHtml(p.date)}</td><td><b>${fmt(+p.credit||0)}</b></td><td>${fmt(+p.balance||0)}</td></tr>`).join('')}</tbody></table>` : '<div class="sub">No payment received yet.</div>';
+  const ledHtml = ledger.length ? `<table class="table" style="margin-top:6px"><thead><tr><th>Date</th><th>Invoice</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody>${ledger.slice().reverse().slice(0,200).map(l=>`<tr><td>${escapeHtml(l.date)}</td><td>${escapeHtml(l.invoice)}</td><td>${l.debit?fmt(l.debit):'—'}</td><td>${l.credit?fmt(l.credit):'—'}</td><td>${fmt(+l.balance||0)}</td></tr>`).join('')}</tbody></table>` : '<div class="sub">No ledger entries.</div>';
+  body.innerHTML = `
+    <div class="cd-head">
+      <div><h2>${escapeHtml(c.name)}</h2>
+        <div class="sub">📞 ${escapeHtml(c.mobile||'-')} &nbsp;·&nbsp; 📍 ${escapeHtml(c.address||'-')}</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${(+c.due||0) > 0 ? `<button class="btn primary" onclick="closeCustomerDetail();openReceivePayment('${escapeJsAttr(c.name)}')">💰 Receive Payment</button>` : ''}
+        <button class="btn" onclick="closeCustomerDetail();openEditCustomer('${escapeJsAttr(c.id)}')">✏️ Edit</button>
+      </div>
+    </div>
+    <div class="cd-stats">
+      <div class="cd-stat"><div class="k">Total purchase</div><div class="v">${fmt(+c.totalPurchase||0)}</div></div>
+      <div class="cd-stat"><div class="k">Due</div><div class="v ${(+c.due||0)>0?'danger':''}">${fmt(+c.due||0)}</div></div>
+      <div class="cd-stat"><div class="k">⭐ Points</div><div class="v">${Math.floor(+c.points||0)}</div></div>
+      <div class="cd-stat"><div class="k">Invoices</div><div class="v">${invCount}</div></div>
+      <div class="cd-stat"><div class="k">First purchase</div><div class="v" style="font-size:14px">${escapeHtml(firstDate)}</div></div>
+      <div class="cd-stat"><div class="k">Last purchase</div><div class="v" style="font-size:14px">${escapeHtml(lastDate)}</div></div>
+    </div>
+    <h3 style="margin:6px 0 0">🧾 Purchases (by date)</h3>
+    ${daysHtml}
+    <h3 style="margin:18px 0 0">💰 Payments received</h3>${payHtml}
+    <details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">📒 Full ledger</summary>${ledHtml}</details>`;
+  document.getElementById('customerDetailModal').classList.add('show');
+}
+function closeCustomerDetail(){ const m = document.getElementById('customerDetailModal'); if(m) m.classList.remove('show'); }
 function renderCustomersTable(){
   const body = document.getElementById('customersTableBody');
   if(!body) return;
-  body.innerHTML = state.customers.map(c=>`<tr>
+  body.innerHTML = state.customers.map(c=>`<tr class="cust-row" onclick="openCustomerDetail('${escapeJsAttr(c.id)}')" title="Click to see everything about this customer">
     <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.mobile)}</td><td>${escapeHtml(c.address||'-')}</td><td>${fmt(c.totalPurchase)}</td><td class="danger">${fmt(c.due)}</td><td>${escapeHtml(c.lastPurchase)}</td><td>${Math.floor(+c.points || 0)}</td>
-    <td style="white-space:nowrap"><button class="link" onclick="openEditCustomer('${c.id}')">Edit</button> <button class="link danger" onclick="deleteCustomer('${c.id}')">Delete</button></td>
+    <td style="white-space:nowrap"><button class="link" onclick="event.stopPropagation();openEditCustomer('${escapeJsAttr(c.id)}')">Edit</button> <button class="link danger" onclick="event.stopPropagation();deleteCustomer('${escapeJsAttr(c.id)}')">Delete</button></td>
   </tr>`).join('');
+  applyRowFilter('customerSearch', 'customersTableBody', true);
+}
+// ===== CUSTOMER NAME / PHONE =====
+// A customer only needs a name OR a phone number. Customers are tracked by name inside the software, so when only a phone
+// number is given, that number is used as the name (it can be renamed later and everything follows the new name).
+function customerNameFrom(v){
+  const nm = String((v && v.name) || '').trim();
+  const ph = String((v && v.mobile) || '').trim();
+  return { name: nm || ph, phone: ph, usedPhoneAsName: !nm && !!ph };
 }
 function openAddCustomer(){
   openFormModal('Add New Customer', [
-    {id:'name', label:'Customer Name', value:''},
-    {id:'mobile', label:'Phone Number', value:''},
-    {id:'address', label:'Customer Address', value:''},
+    {id:'name', label:'Customer Name (or give a phone number)', value:''},
+    {id:'mobile', label:'Phone Number (or give a name)', value:''},
+    {id:'address', label:'Customer Address (optional)', value:''},
   ], (v)=>{
-    const nm = v.name.trim();
-    if(!nm){ showAlertDialog('Please enter the name.'); return false; }
+    const cn = customerNameFrom(v), nm = cn.name;
+    if(!nm){ showAlertDialog('Please enter a name or a phone number — either one is enough.', {icon:'👤'}); return false; }
     if(nm.toLowerCase() === 'walk-in customer' || state.customers.some(x=>String(x.name).trim().toLowerCase() === nm.toLowerCase())){
       showAlertDialog('A customer with this name already exists. Customers are tracked by name, so please use a different name (for example add the area or phone).', {icon:'⚠️', title:'Duplicate Name'}); return false;
     }
-    state.customers.push({id:uid(), name:nm, mobile:v.mobile||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-', points:0});
+    state.customers.push({id:uid(), name:nm, mobile:cn.phone||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-', points:0});
     save(); renderCustomersTable(); renderPOSCustomers(); renderDashboard();
   });
 }
 // POS থেকেই জরুরি নতুন কাস্টমার যোগ — সেভ হলে সাথে সাথে সিলেক্ট হয়ে যায়
 function openAddCustomerFromPOS(){
   openFormModal('Add New Customer', [
-    {id:'name', label:'Customer Name', value:''},
-    {id:'mobile', label:'Phone Number', value:''},
-    {id:'address', label:'Customer Address', value:''},
+    {id:'name', label:'Customer Name (or give a phone number)', value:''},
+    {id:'mobile', label:'Phone Number (or give a name)', value:''},
+    {id:'address', label:'Customer Address (optional)', value:''},
   ], (v)=>{
-    const name = (v.name||'').trim();
-    if(!name){ showAlertDialog('Please enter the name.'); return false; }
-    if(state.customers.some(c=>c.name.toLowerCase()===name.toLowerCase())){ showAlertDialog('A customer with this name already exists.', {icon:'⚠️'}); return false; }
-    state.customers.push({id:uid(), name, mobile:v.mobile||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-'});
+    const cn = customerNameFrom(v), name = cn.name;
+    if(!name){ showAlertDialog('Please enter a name or a phone number — either one is enough.', {icon:'👤'}); return false; }
+    if(name.toLowerCase() === 'walk-in customer' || state.customers.some(c=>String(c.name).trim().toLowerCase()===name.toLowerCase())){ showAlertDialog('A customer with this name already exists.', {icon:'⚠️'}); return false; }
+    state.customers.push({id:uid(), name, mobile:cn.phone||'-', address:v.address||'', totalPurchase:0, due:0, lastPurchase:'-', points:0});
     save(); renderCustomersTable(); renderPOSCustomers(); renderDashboard();
     const sel = document.getElementById('posCustomer');
     if(sel) sel.value = name;
@@ -2024,17 +2227,17 @@ function openEditCustomer(id){
   const c = state.customers.find(x=>x.id===id);
   if(!c) return;
   openFormModal('Edit Customer', [
-    {id:'name', label:'Customer Name', value:c.name},
-    {id:'mobile', label:'Phone Number', value:c.mobile==='-'?'':c.mobile},
-    {id:'address', label:'Customer Address', value:c.address||''},
+    {id:'name', label:'Customer Name (or give a phone number)', value:c.name},
+    {id:'mobile', label:'Phone Number (or give a name)', value:c.mobile==='-'?'':c.mobile},
+    {id:'address', label:'Customer Address (optional)', value:c.address||''},
   ], (v)=>{
-    const nm = v.name.trim();
-    if(!nm){ showAlertDialog('Please enter the name.'); return false; }
+    const cn = customerNameFrom(v), nm = cn.name;
+    if(!nm){ showAlertDialog('Please enter a name or a phone number — either one is enough.', {icon:'👤'}); return false; }
     if(nm.toLowerCase() === 'walk-in customer' || state.customers.some(x=>x.id !== c.id && String(x.name).trim().toLowerCase() === nm.toLowerCase())){
       showAlertDialog('Another customer already has this name. Please use a different name.', {icon:'⚠️', title:'Duplicate Name'}); return false;
     }
     const oldName = c.name;
-    c.name = nm; c.mobile = v.mobile||'-'; c.address = v.address||'';
+    c.name = nm; c.mobile = cn.phone||'-'; c.address = v.address||'';
     // customers are linked to sales / ledger / held orders by NAME, so a rename must follow everywhere or the history is lost
     if(oldName !== nm){
       (state.sales||[]).forEach(x=>{ if(x.customer === oldName) x.customer = nm; });
@@ -2063,6 +2266,7 @@ function renderLedgerTable(){
   const total = state.customers.reduce((a,c)=>a+c.due,0);
   setText('totalOutstanding', fmt(total));
   setText('outstandingCount', 'Across ' + state.customers.filter(c=>c.due>0).length + ' customers');
+  applyRowFilter('ledgerSearch', 'ledgerTableBody', true);
 }
 // A collected payment is now applied to the customer's oldest unpaid invoices first, so every invoice's `due` always shows
 // what is still unpaid (before, sale.due stayed at the original amount forever).
@@ -2094,11 +2298,11 @@ function reconcileInvoiceDues(s){
   });
   return changed;
 }
-function openReceivePayment(){
+function openReceivePayment(prefillName){
   const dueCustomers = state.customers.filter(c=>c.due>0);
   if(!dueCustomers.length){ showAlertDialog('No customer currently has any due.', {icon:'👥'}); return; }
   openFormModal('Receive Payment', [
-    {id:'customer', label:'Customer', type:'select', options: dueCustomers.map(c=>({value:c.name, label:`${c.name} (Due: ${fmt(c.due)})`})), value:dueCustomers[0].name},
+    {id:'customer', label:'Customer', type:'select', options: dueCustomers.map(c=>({value:c.name, label:`${c.name} (Due: ${fmt(c.due)})`})), value:(dueCustomers.some(c=>c.name===prefillName) ? prefillName : dueCustomers[0].name)},
     {id:'amount', label:'Amount Received', type:'number', value:0},
   ], (v)=>{
     const cust = state.customers.find(c=>c.name===v.customer);
@@ -2164,6 +2368,7 @@ function renderSuppliersTable(){
     <td class="${(+s.due||0) > 0 ? 'danger' : ''}">${fmt(+s.due||0)}</td>
     <td style="white-space:nowrap">${(+s.due||0) > 0 ? `<button class="link" onclick="openPaySupplier('${escapeJsAttr(s.id)}')">💸 Pay</button> ` : ''}<button class="link" onclick="openEditSupplier('${escapeJsAttr(s.id)}')">Edit</button> <button class="link danger" onclick="deleteSupplier('${escapeJsAttr(s.id)}')">Delete</button></td>
   </tr>`).join('') : `<tr><td colspan="5" class="sub" style="text-align:center;padding:16px 0">No suppliers added yet. Click "+ Add Supplier" to add one.</td></tr>`;
+  applyRowFilter('supplierSearch', 'suppliersTableBody', true);
 }
 function supplierOptionsHTML(){
   ensureMetaLists();
@@ -2377,13 +2582,22 @@ async function savePurchaseForm(){
       }
     } else {
       try{
-        const n = await window.Firebase.getNextPurchaseNumber(currentShopId);
+        if(navigator.onLine === false || _netDown) throw Object.assign(new Error('offline'), {code:'unavailable'});
+        const n = await withTimeout(window.Firebase.getNextPurchaseNumber(currentShopId), 8000);
         invoice = 'P-' + String(n).padStart(4, '0');
         state.purchaseCounter = n + 1;
       }catch(e){
-        console.error(e);
-        showAlertDialog('Purchase নম্বর তৈরি করা যায়নি। ইন্টারনেট চেক করে আবার চেষ্টা করুন।', {icon:'⚠️'});
-        return;
+        if(isNetworkError(e)){
+          // offline: continue the numbering on this device (it is merged by the "highest counter wins" rule when uploaded)
+          let n = Math.max(1, +state.purchaseCounter || 1);
+          while(state.purchases.some(p => p.invoice === 'P-' + String(n).padStart(4, '0'))) n++;
+          invoice = 'P-' + String(n).padStart(4, '0');
+          state.purchaseCounter = n + 1;
+        } else {
+          console.error(e);
+          showAlertDialog('Purchase নম্বর তৈরি করা যায়নি। আবার চেষ্টা করুন।', {icon:'⚠️'});
+          return;
+        }
       }
     }
     // new product cost (weighted average by default) — computed from the stock BEFORE this purchase is added
@@ -2403,11 +2617,13 @@ async function savePurchaseForm(){
 
     // [ফিক্স #2.4] সেভের ফলাফল দেখা — ফেল হলে একবার নিজে থেকে আবার চেষ্টা, তারপরও ফেল হলে স্পষ্ট সতর্কতা
     let res = await save();
-    if(res && !res.ok && !res.skipped){
+    // Offline / upload failed: the purchase is already stored on this device and uploads by itself, so there is nothing to
+    // warn about. Only if even the device could not store it (very rare) the cashier is warned.
+    if(res && !res.ok && !res.skipped && !res.offline){
       await new Promise(r=>setTimeout(r, 1500));
       res = await save();
     }
-    if(res && !res.ok && !res.skipped){
+    if(res && !res.ok && !res.skipped && !_localOK){
       showAlertDialog(`Purchase ${invoice} এখনো সার্ভারে সেভ হয়নি।\n\nইন্টারনেট ঠিক হলে পরের যেকোনো সেভের সাথে এটি নিজে থেকে সেভ হবে। কিন্তু তার আগে এই পেজ বন্ধ বা রিফ্রেশ করলে এই Purchase হারিয়ে যাবে এবং Purchase নম্বরে ফাঁক (gap) থেকে যাবে।\n\nনেট ঠিক হলে যেকোনো একটা কাজ করে সেভ নিশ্চিত করুন।`, {icon:'⚠️', title:'সেভ সম্পূর্ণ হয়নি'});
     }
   } finally { _savingPurchase = false; }
@@ -2425,6 +2641,7 @@ function renderPurchasesTable(){
     <td>${p.id && p.items>0 ? `<button class="link danger" onclick="processPurchaseReturn('${p.id}')">↩ Return</button>` : '—'}</td>
   </tr>`;
   }).join('');
+  applyRowFilter('purchaseSearch', 'purchasesTableBody', true);
 }
 
 function renderPurchaseReturnsTable(){
@@ -2861,7 +3078,6 @@ function fillSettingsForm(){
     if(el) el.value = s[map[id]] !== undefined ? s[map[id]] : (id==='settingVatPercent' || id==='settingDefaultDiscount' ? 0 : '');
   });
   const _vb = document.getElementById('settingVoidBy'); if(_vb) _vb.value = s.voidBy === 'manager' ? 'manager' : 'owner';
-  const _rb = document.getElementById('settingReviewBeforePay'); if(_rb) _rb.value = s.reviewBeforePay === 'off' ? 'off' : 'on';
   const symEl = document.getElementById('settingCurrencySymbol');
   if(symEl) symEl.value = s.currencySymbol || '৳';
   const placeEl = document.getElementById('settingCurrencyPlacement');
@@ -2964,9 +3180,8 @@ function saveSettings(){
   state.settings.vatPercent = +document.getElementById('settingVatPercent').value || 0;
   { const _lp = (document.getElementById('settingLoyaltyPointValue') || {}).value;
     state.settings.loyaltyPointValue = (_lp === undefined || _lp === '') ? 1 : Math.max(0, parseFloat(_lp) || 0); }
-  { const _vb = document.getElementById('settingVoidBy'), _rb = document.getElementById('settingReviewBeforePay');
-    state.settings.voidBy = (_vb && _vb.value === 'manager') ? 'manager' : 'owner';
-    state.settings.reviewBeforePay = (_rb && _rb.value === 'off') ? 'off' : 'on'; }
+  { const _vb = document.getElementById('settingVoidBy');
+    state.settings.voidBy = (_vb && _vb.value === 'manager') ? 'manager' : 'owner'; }
   state.settings.ownerName = document.getElementById('settingOwnerName').value;
   state.settings.footerNote = document.getElementById('settingFooterNote').value;
   state.settings.storeCode = document.getElementById('settingStoreCode').value;
@@ -3686,15 +3901,63 @@ function enforceAccessPolicy(){
   }
   renderBanners();
 }
+/* ===================== CENTERED NOTICE POP-UPS (updates) ===================== */
+// One calm pop-up in the middle of the screen that everybody reads once. It does not close by clicking outside.
+const APP_VERSION = '2026.12.23';
+const RELEASE_NOTES = {
+  icon: '🎉',
+  title: 'সফটওয়্যার আপডেট হয়েছে',
+  intro: 'এই আপডেটে নতুন যা যা যোগ হয়েছে:',
+  lines: [
+    'ইন্টারনেট ছাড়াও কাজ: একবার লগইন করার পর নেট না থাকলেও বিক্রি, রিটার্ন, ক্রয়, খরচ সবই চলবে। সব কাজ ডিভাইসে সেভ থাকবে, নেট এলে নিজে থেকে আপলোড হবে। চাইলে "📲 Install app" বাটনে চেপে অ্যাপ হিসেবেও ইনস্টল করা যাবে।',
+    'গ্রাহকের নামে ক্লিক করলে তার সব কেনাকাটার বিস্তারিত দেখা যাবে — কোন তারিখে, কোন ইনভয়েসে, কোন পণ্য কত করে নিয়েছে।',
+    'গ্রাহক যোগ করতে এখন শুধু নাম অথবা শুধু ফোন নম্বর দিলেই হবে।',
+    'ভুল করে বিক্রি হয়ে গেলে "Void" দিয়ে বাতিল করা যাবে (কারণ লিখে)। বাতিল বিক্রি হিসাব থেকে বাদ যাবে, তালিকা আলাদা থাকবে।',
+    'সব সার্চ বক্সে Enter চাপলে সার্চ হবে। গ্রাহক, বাকি-খাতা, সরবরাহকারী ও ক্রয়ের পাতায় নতুন সার্চ বক্স।',
+    'সরবরাহকারীর বাকি, লয়ালটি পয়েন্ট ব্যবহার, আর কার্টে প্রতিটি পণ্যের জন্য স্পষ্ট "Discount" বাটন যোগ হয়েছে।',
+    'Pay চাপার পর রিসিট আরও দ্রুত আসবে, আর বারকোড স্ক্যান করলে ভুল করে বিক্রি হয়ে যাওয়া বন্ধ হয়েছে।'
+  ]
+};
+function noticeLinesFrom(text){
+  return String(text || '').split(/\r?\n/).map(l => l.replace(/^\s*[-•*✔✅▪●]+\s*/, '').trim()).filter(Boolean);
+}
+function showNoticePopup(opts){
+  return new Promise(resolve=>{
+    const old = document.getElementById('noticePopup'); if(old) old.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'noticePopup'; wrap.className = 'modal show'; wrap.style.zIndex = '3000';
+    const items = (opts.lines || []).map(l => '<li>' + escapeHtml(l) + '</li>').join('');
+    wrap.innerHTML = '<div class="receiptWrap notice-card" role="dialog" aria-modal="true">'
+      + '<div class="notice-ic">' + escapeHtml(opts.icon || '🎉') + '</div>'
+      + '<h2>' + escapeHtml(opts.title || '') + '</h2>'
+      + (opts.intro ? '<p class="notice-intro">' + escapeHtml(opts.intro) + '</p>' : '')
+      + '<ul class="notice-list">' + items + '</ul>'
+      + '<button type="button" class="btn primary notice-ok">' + escapeHtml(opts.okLabel || 'ঠিক আছে, বুঝেছি') + '</button></div>';
+    document.body.appendChild(wrap);
+    wrap.querySelector('.notice-ok').addEventListener('click', ()=>{ wrap.remove(); resolve(); });
+  });
+}
+function showReleaseNotesOnce(){
+  try{ if(localStorage.getItem('sbpos_seen_version') === APP_VERSION) return; }catch(e){}
+  showNoticePopup(RELEASE_NOTES).then(()=>{ try{ localStorage.setItem('sbpos_seen_version', APP_VERSION); }catch(e){} });
+}
 async function loadAnnouncements(){
   try{
     const list = await window.Firebase.listAnnouncements(15);
     const now = Date.now();
     let dismissed = [];
     try{ dismissed = JSON.parse(localStorage.getItem('sbAnnDismissed') || '[]'); }catch(e){}
-    _announcements = list.filter(a => (!a.expiresAt || a.expiresAt > now) && !dismissed.includes(a.id)
+    const visible = list.filter(a => (!a.expiresAt || a.expiresAt > now) && !dismissed.includes(a.id)
       && (a.target !== 'shops' || (a.shopIds || []).includes(currentShopId)));
+    _announcements = visible.filter(a => a.level !== 'update');            // banners
+    const popups = visible.filter(a => a.level === 'update');              // "update" notices: a centered pop-up, read once
     renderBanners();
+    (async () => {
+      for(const a of popups){
+        await showNoticePopup({ icon:'🎉', title: a.title || 'নতুন আপডেট', lines: noticeLinesFrom(a.message) });
+        dismissAnnouncement(a.id);
+      }
+    })();
   }catch(e){ console.warn('Announcements not loaded', e); }
 }
 function dismissAnnouncement(id){
@@ -3738,12 +4001,15 @@ function showLoginScreen(msg){
 /* ---- Top banners (offline / not saved) ----
    They are fixed to the top. syncBanners() stacks them one under the other and tells the page how much space they take,
    so the page moves down instead of the banner hiding the top bar. */
+let _bannerH = -1;
 function syncBanners(){
   try{
     const off = document.getElementById('offlineBanner'), uns = document.getElementById('unsavedBanner');
     let h = 0;
     if(off && off.style.display === 'block'){ off.style.top = '0px'; h += Number(off.offsetHeight) || 0; }
     if(uns){ uns.style.top = h + 'px'; h += Number(uns.offsetHeight) || 0; }
+    if(h === _bannerH) return;
+    _bannerH = h;
     document.documentElement.style.setProperty('--banner-h', h + 'px');
     if(document.body && document.body.classList) document.body.classList.toggle('banner-on', h > 0);
   }catch(e){}
@@ -3808,10 +4074,18 @@ async function doLogout(){
   if(unsubscribeState){ unsubscribeState(); unsubscribeState = null; }
   stopAdminNotifWatcher();
   currentUid = null;
+  { // a clean logout also removes the shop's copy from this device (shared computers). Un-uploaded work is never deleted.
+    const _shop = currentShopId, _uid = _lastAuthUser && _lastAuthUser.uid;
+    if(!_localDirty && !_unsaved){
+      if(_shop) idbDel('shop:' + _shop).catch(()=>{});
+      if(_uid) idbDel('session:' + _uid).catch(()=>{});
+    }
+  }
   currentShopId = null;
   currentRole = 'Admin';
   currentPermissions = null;
   _lastAuthUser = null;
+  _offlineStart = false; _netDown = false; _localDirty = false;
   window.Firebase.logout();
 }
 function getEffectiveScreens(){
@@ -3863,30 +4137,59 @@ async function initAfterAuth(user){
     currentUserEmail = user.email || '';
     currentUid = user.uid;
 
-    // Is this user staff at someone's shop? Check for an existing link first, then check invites
-    let link = await window.Firebase.getStaffLink(user.uid);
-    if(!link){
-      const invite = await window.Firebase.getInvite(user.email);
-      if(invite){
-        await window.Firebase.linkStaff(user.uid, invite.ownerUid, invite.role, invite.name, user.email, invite.phone, invite.address, invite.permissions);
-        await window.Firebase.deleteInvite(user.email);
-        link = { ownerUid: invite.ownerUid, role: invite.role, name: invite.name, phone: invite.phone, address: invite.address, permissions: invite.permissions };
+    // ---- who is this user and which shop is his? Needs internet the FIRST time on a device; afterwards it is remembered here ----
+    let link = null, remote = null, offlineStart = false, recovered = false;
+    try{
+      if(navigator.onLine === false) throw Object.assign(new Error('offline'), {code:'unavailable'});
+      // Is this user staff at someone's shop? Check for an existing link first, then check invites
+      link = await withTimeout(window.Firebase.getStaffLink(user.uid), 8000);
+      if(!link){
+        const invite = await withTimeout(window.Firebase.getInvite(user.email), 8000);
+        if(invite){
+          await window.Firebase.linkStaff(user.uid, invite.ownerUid, invite.role, invite.name, user.email, invite.phone, invite.address, invite.permissions);
+          await window.Firebase.deleteInvite(user.email);
+          link = { ownerUid: invite.ownerUid, role: invite.role, name: invite.name, phone: invite.phone, address: invite.address, permissions: invite.permissions };
+        }
+      }
+      if(link){
+        currentShopId = link.ownerUid;
+        currentRole = link.role || 'Cashier';
+        currentPermissions = Array.isArray(link.permissions) && link.permissions.length ? link.permissions : null;
+      } else {
+        currentShopId = user.uid; // Independent owner — their own shop
+        currentRole = 'Admin';
+        currentPermissions = null;
+      }
+      applyFeatures(null, false);
+      applyPermissions();              // menus are decided BEFORE anything is shown
+      remote = await withTimeout(window.Firebase.loadState(currentShopId), 15000);
+      idbSet('session:' + user.uid, { shopId: currentShopId, role: currentRole, permissions: currentPermissions, savedAt: Date.now() }).catch(()=>{});
+    }catch(netErr){
+      if(!isNetworkError(netErr)) throw netErr;
+      // No internet: open the copy of the shop kept on this device (possible once he has logged in here with internet before)
+      const sess = await idbGet('session:' + user.uid).catch(()=>null);
+      const cached = sess ? await idbGet('shop:' + sess.shopId).catch(()=>null) : null;
+      if(!sess || !cached || !cached.state) throw netErr;
+      currentShopId = sess.shopId;
+      currentRole = sess.role || 'Cashier';
+      currentPermissions = sess.permissions || null;
+      applyFeatures(null, false);
+      applyPermissions();
+      remote = cached.state;
+      offlineStart = true;
+      _localDirty = !!cached.dirty;
+      window.Firebase.restoreBaseSnapshot(cached.base);
+    }
+    if(seq !== _authInitSeq) return; // a newer login/logout happened meanwhile
+    // Work done offline earlier that was never uploaded (window closed / internet still off): take it back and merge it below
+    if(!offlineStart && remote){
+      const prev = await idbGet('shop:' + currentShopId).catch(()=>null);
+      if(prev && prev.dirty && prev.state && prev.base && prev.base.data){
+        remote = prev.state;
+        window.Firebase.restoreBaseSnapshot(prev.base, true);   // the OLD base makes the merge with the server's newer data correct
+        _localDirty = true; recovered = true;
       }
     }
-    if(link){
-      currentShopId = link.ownerUid;
-      currentRole = link.role || 'Cashier';
-      currentPermissions = Array.isArray(link.permissions) && link.permissions.length ? link.permissions : null;
-    } else {
-      currentShopId = user.uid; // Independent owner — their own shop
-      currentRole = 'Admin';
-      currentPermissions = null;
-    }
-    applyFeatures(null, false);
-    applyPermissions();              // menus are decided BEFORE anything is shown
-
-    const remote = await window.Firebase.loadState(currentShopId);
-    if(seq !== _authInitSeq) return; // a newer login/logout happened meanwhile
     if(remote){
       state = remote;
       hydrateStateDefaults(state);
@@ -3908,20 +4211,20 @@ async function initAfterAuth(user){
     updateOnlineBanner();
     renderAll();
     hideAppLoading();
+    _offlineStart = offlineStart;
+    if(offlineStart){ _netDown = true; if(_localDirty) markUnsaved(); }
     loadAppPolicy();                 // expiry rules, maintenance, announcements (non-blocking)
-    logRegularAction('Login', 'User logged in successfully');
-    refillInvoicePool();             // [স্পিড ফিক্স] প্রথম বিক্রির আগেই Invoice নম্বর রেডি
+    logRegularAction('Login', offlineStart ? 'User logged in (offline mode)' : 'User logged in successfully');
+    refillInvoicePool();             // [স্পিড ফিক্স] প্রথম বিক্রির আগেই Invoice নম্বর রেডি (offline হলে নিজে থেকেই বাদ)
     setTimeout(optimizeStoredImages, 4000);
     setTimeout(checkDeviceClock, 2500);
     setTimeout(promptImageMigration, 3500);   // পুরনো প্রোডাক্ট ছবি থাকলে ব্যাকআপসহ সরানোর অফার
-    if(unsubscribeState) unsubscribeState();
-    unsubscribeState = window.Firebase.watchState(currentShopId, function(remoteState){
-      isRemoteUpdate = true;
-      state = remoteState;
-      hydrateStateDefaults(state);
-      renderAll();
-      isRemoteUpdate = false;
-    }, onStateListenerError, function(meta){ applyShopMeta(meta); showToast('Your software settings were updated by the administrator.', 'info'); });
+    setTimeout(showReleaseNotesOnce, 1500);
+    if(!offlineStart){
+      if(recovered){ await save(); }          // upload + merge the work that was waiting on this device
+      startStateWatcher();
+      persistLocalSoon(true);
+    }
   }catch(e){
     console.error('initAfterAuth failed', e);
     if(seq === _authInitSeq){
@@ -3929,6 +4232,20 @@ async function initAfterAuth(user){
       else showAppLoadingError('Could not load your shop — please check your internet connection.');
     }
   }
+}
+// Live updates from other devices. While this device has changes the server does not have yet, incoming data is NOT swapped in
+// (that would erase the unsent work) — the next save merges both sides properly.
+function startStateWatcher(){
+  if(!currentShopId || !window.Firebase) return;
+  if(unsubscribeState) unsubscribeState();
+  unsubscribeState = window.Firebase.watchState(currentShopId, function(remoteState){
+    isRemoteUpdate = true;
+    state = remoteState;
+    hydrateStateDefaults(state);
+    renderAll();
+    isRemoteUpdate = false;
+    persistLocalSoon();
+  }, onStateListenerError, function(meta){ applyShopMeta(meta); persistLocalSoon(); }, function(){ return _localDirty || _unsaved; });
 }
 function startAuthFlow(){
   window.Firebase.onAuthChange(function(user){
@@ -4059,7 +4376,9 @@ const LABEL_INFO_FIELDS = [
   {id:'mrp', label:'MRP (price tag)', checked:true, size:11},
 ];
 let labelSelection = {}; // productId -> qty (in-memory only, resets per session)
-let labelQtyDraft = {};  // qty typed for a product that is not ticked yet — used when it is ticked later
+let labelQtyDraft = {};
+let _labelKeepPreselect = false;   // true only when the Products screen sent specific products to the Barcode screen
+let _labelPrintStarted = false;  // qty typed for a product that is not ticked yet — used when it is ticked later
 
 function getLabelPrefs(){ return (state && state.settings && state.settings.labelPrefs) || {}; }
 function getSavedLabelSizes(){ return (state && state.settings && Array.isArray(state.settings.labelSizes)) ? state.settings.labelSizes : []; }
@@ -4472,6 +4791,7 @@ function renderBarcodeLabelsAndPrint(items, size, opts, layout){
   let tooDense = false;
   const dot = _dotMm();
   const heightDots = Math.max(20, Math.round(barH / dot));
+  _labelPrintStarted = true;
   printHTMLNow(bodyHTML, css, function(area){
     area.querySelectorAll('svg.bl-svg').forEach(function(svg){
       const code = svg.getAttribute('data-code') || '';
@@ -4564,7 +4884,13 @@ function previewAndPrintLabels(){
   if(!size) return;
   const layout = document.getElementById('labelLayoutSelect')?.value || 'roll';
   saveLabelPrefs();
+  _labelPrintStarted = false;
   renderBarcodeLabelsAndPrint(items, size, opts, layout);
+  if(_labelPrintStarted){   // printed: start over with a fresh, empty list for the next job
+    labelSelection = {}; labelQtyDraft = {};
+    const _ls = document.getElementById('labelProductSearch'); if(_ls) _ls.value = '';
+    renderLabelProductsTable(); updateLabelSelCount();
+  }
 }
 // Quick actions from the Products screen — jump to the Barcode Print screen pre-selected
 function printBarcodeLabel(id){
@@ -4574,6 +4900,7 @@ function printBarcodeLabel(id){
   if(!isVariable && !p.sku){ showAlertDialog('This product has no SKU/barcode set. Please edit it and add a SKU first.', {icon:'⚠️'}); return; }
   labelSelection = {}; labelQtyDraft = {};
   getSellableItems().filter(x=>x.refId===id).forEach(x=>{ if(x.sku) labelSelection[x.key] = x.stock || 1; });
+  _labelKeepPreselect = true;
   show('barcodePrint');
   renderBarcodePrintScreen();
 }
@@ -4582,6 +4909,7 @@ function printAllBarcodeLabels(){
   if(!withSku.length){ showAlertDialog('No products have a SKU/barcode set.', {icon:'⚠️'}); return; }
   labelSelection = {}; labelQtyDraft = {};
   withSku.forEach(p=>{ labelSelection[p.key] = Math.max(1, Math.min(50, p.stock||1)); });
+  _labelKeepPreselect = true;
   show('barcodePrint');
   renderBarcodePrintScreen();
 }
@@ -4756,7 +5084,38 @@ function onGlobalScanKey(e){
   clearTimeout(scanTimer);
   scanTimer = setTimeout(()=>{ scanBuffer = ''; }, 300);
 }
-document.addEventListener('keydown', onGlobalScanKey, true);   // capture phase: runs before the focused button sees the key
+document.addEventListener('keydown', onGlobalScanKey, true);
+// Enter inside any search box runs that search (the live search already runs while typing; Enter makes it explicit and, on a
+// phone, closes the keyboard). The POS box (#search) has its own Enter handling above.
+function onSearchEnter(e){
+  if(e.key !== 'Enter' || e.isComposing) return;
+  const el = e.target;
+  if(!el || el.tagName !== 'INPUT' || !el.classList || !el.classList.contains('search') || el.id === 'search') return;
+  e.preventDefault();
+  if(el.id === 'returnInvoiceSearch') searchReturnInvoice();
+  else el.dispatchEvent(new Event('input', {bubbles:true}));
+  if(window.matchMedia && window.matchMedia('(pointer: coarse)').matches) el.blur();
+}
+document.addEventListener('keydown', onSearchEnter, true);
+// Shows only the table rows that contain the typed text (used by the Customers, Due Ledger, Suppliers and Purchases screens).
+function applyRowFilter(inputId, bodyId, fresh){
+  const inp = document.getElementById(inputId), body = document.getElementById(bodyId);
+  if(!inp || !body) return;
+  const q = String(inp.value || '').trim().toLowerCase();
+  if(fresh && !q) return;   // a table that was just redrawn with an empty search box needs no work (keeps big tables fast)
+  const rows = Array.from(body.querySelectorAll('tr:not([data-nomatch])'));
+  let shown = 0;
+  rows.forEach(tr=>{
+    const hit = !q || String(tr.textContent || '').toLowerCase().includes(q);
+    tr.style.display = hit ? '' : 'none';
+    if(hit) shown++;
+  });
+  const old = body.querySelector('tr[data-nomatch]'); if(old) old.remove();
+  if(q && rows.length && !shown){
+    const cols = (body.closest('table') && body.closest('table').querySelectorAll('thead th').length) || 5;
+    body.insertAdjacentHTML('beforeend', '<tr data-nomatch="1"><td colspan="' + cols + '" class="sub" style="text-align:center;padding:16px 0">No matching results</td></tr>');
+  }
+}   // capture phase: runs before the focused button sees the key
 /* ===================== NUMBER TO WORDS ===================== */
 function amountInWords(n){
   n = r2(n);
@@ -5173,10 +5532,20 @@ function closeDueReceiptModal() {
 }
 
 // ২. Regular Admin Activity Log (সেল, লগইন, লগআউট লগ করা)
+let _pendingLogs = (function(){ try{ return JSON.parse(localStorage.getItem('sbpos_pending_logs') || '[]'); }catch(e){ return []; } })();
+function _storePendingLogs(){ try{ localStorage.setItem('sbpos_pending_logs', JSON.stringify(_pendingLogs.slice(-300))); }catch(e){} }
+function flushPendingLogs(){
+  if(!window.Firebase || !currentShopId || navigator.onLine === false || !_pendingLogs.length) return;
+  const list = _pendingLogs.splice(0); _storePendingLogs();
+  list.forEach(l => { try{ window.Firebase.logRegularAction(currentShopId, l.action, l.details).catch(()=>{}); }catch(e){} });
+}
 async function logRegularAction(action, details) {
   if (currentShopId && window.Firebase) {
+    if(navigator.onLine === false || _netDown){   // no internet: keep the log line, send it later
+      _pendingLogs.push({ action, details: String(details || '') + ' (offline ' + nowTime() + ')' }); _storePendingLogs(); return;
+    }
     try {
-      await window.Firebase.logRegularAction(currentShopId, action, details);
+      await withTimeout(window.Firebase.logRegularAction(currentShopId, action, details), 8000);
     } catch (e) { console.warn("Logging failed", e); }
   }
 }
@@ -6815,6 +7184,11 @@ function _isSalesCashEntry(c){
 }
 // দোকানের লগইন পাসওয়ার্ড চেয়ে যাচাই করে — সঠিক হলে true
 async function confirmShopPassword(){
+  // The password is checked by the server, so this one confirmation needs internet (everything else works offline).
+  if(navigator.onLine === false){
+    showAlertDialog('এই কাজের জন্য পাসওয়ার্ড যাচাই করতে ইন্টারনেট লাগে। ইন্টারনেট এলে আবার চেষ্টা করুন।\n\n(Password confirmation needs internet. Please try again when you are online.)', {icon:'📴', title:'Internet needed'});
+    return false;
+  }
   const pw = await showPromptDialog('Enter your shop login password to confirm.', '', {icon:'🔐', title:'Password Required', type:'password', okLabel:'Confirm'});
   if(pw === null) return false;
   if(!pw){ showAlertDialog('Password is required.', {icon:'⚠️'}); return false; }
@@ -6823,8 +7197,8 @@ async function confirmShopPassword(){
     return true;
   }catch(e){
     const code = (e && e.code) || '';
-    const msg = (code === 'auth/too-many-requests') ? 'Too many attempts. Please wait a while and try again.' : 'Wrong password. Nothing was deleted.';
-    showAlertDialog(msg, {icon:'❌', title:'Not Deleted'});
+    const msg = (code === 'auth/too-many-requests') ? 'Too many attempts. Please wait a while and try again.' : (isNetworkError(e) ? 'No connection to the server. Please try again when the internet is stable.' : 'Wrong password. Nothing was changed.');
+    showAlertDialog(msg, {icon:'❌', title:'Not Confirmed'});
     return false;
   }
 }
@@ -7570,7 +7944,7 @@ async function openAnnounceModal(ids){
       <div class="field full"><label>Message</label><textarea id="anMsg" placeholder="What should the shops know?"></textarea></div>
     </div></div>
   <div class="sm-card"><h3>🎯 Style &amp; audience</h3>
-    ${optCards('anLevel', [{v:'info', icon:'ℹ️', t:'Information', d:'Green banner'}, {v:'warning', icon:'⚠️', t:'Warning', d:'Yellow banner'}], 'info')}
+    ${optCards('anLevel', [{v:'info', icon:'ℹ️', t:'Information', d:'Green banner'}, {v:'warning', icon:'⚠️', t:'Warning', d:'Yellow banner'}, {v:'update', icon:'🎉', t:'Update notice', d:'Centered pop-up everyone reads once (write in Bangla; one line = one point)'}], 'info')}
     <div class="sm-grid" style="margin-top:12px">
       <div class="field"><label>Send to</label><select id="anTarget"><option value="all">All shops</option>${n ? `<option value="shops" selected>The ${n} selected shop(s)</option>` : ''}</select></div>
       <div class="field"><label>Show for (days)</label><input type="number" id="anDays" min="1" max="90" value="7"></div>
@@ -7773,3 +8147,24 @@ function openSaleDetail(invoice){
   document.getElementById('saleDetailModal').classList.add('show');
 }
 function closeSaleDetail(){ document.getElementById('saleDetailModal').classList.remove('show'); }
+
+/* ===================== INSTALL AS AN APP + OFFLINE FILES ===================== */
+let _installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault(); _installEvt = e;
+  const b = document.getElementById('installAppBtn'); if(b) b.style.display = '';
+});
+window.addEventListener('appinstalled', () => {
+  _installEvt = null;
+  const b = document.getElementById('installAppBtn'); if(b) b.style.display = 'none';
+});
+async function installApp(){
+  if(!_installEvt) return;
+  try{ _installEvt.prompt(); await _installEvt.userChoice; }catch(e){}
+  _installEvt = null;
+  const b = document.getElementById('installAppBtn'); if(b) b.style.display = 'none';
+}
+// The service worker keeps the software's files on the device so it can open without internet.
+if('serviceWorker' in navigator){
+  window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(e => console.warn('Offline files not enabled', e)); });
+}

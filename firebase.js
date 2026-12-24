@@ -163,6 +163,14 @@ window.Firebase = {
   },
   // প্রতি দোকানের ডেটা — shopId অনুযায়ী আলাদা ডকুমেন্ট (মালিকের uid = shopId)
   getLastMeta(){ return lastMeta; },
+  // ===== offline support: the software keeps a copy of the last synced data (the "base") on the device, so changes made
+  // without internet can still be merged safely with the server's data later =====
+  getBaseSnapshot(){ return { data: baseData, version: baseVersion, meta: lastMeta }; },
+  restoreBaseSnapshot(s, keepMeta){
+    if(!s) return;
+    baseData = s.data || null; baseVersion = s.version || 0;
+    if(s.meta && !keepMeta) lastMeta = s.meta;
+  },
   async loadState(shopId){
     const snap = await getDoc(stateDocFor(shopId));
     if(!snap.exists()){ setBase(null, 0); lastMeta = metaOf(null); return null; }
@@ -237,7 +245,7 @@ window.Firebase = {
       return { ok: false, conflict: false, sizeWarning: false, error: e.message };
     }
   },
-  watchState(shopId, cb, onError, onMeta){
+  watchState(shopId, cb, onError, onMeta, shouldDefer){
     if(!shopId) return null;
     return onSnapshot(stateDocFor(shopId), (snap)=>{
       if(!snap.exists()) return;
@@ -251,6 +259,9 @@ window.Firebase = {
       if(d.updatedBy === SESSION_ID) return; // এই সেশনের নিজের লেখা — saveState নিজেই base আপডেট করে
       // নিজের লেখার echo বা পুরনো ভার্সন → উপেক্ষা (নইলে চলমান এডিট মুছে যেতে পারে)
       if(baseVersion && v <= baseVersion) return;
+      // this device has changes not yet uploaded: do NOT replace anything now. The next save merges them with the server's data
+      // (3-way merge needs the OLD base, so the base must stay where it is).
+      if(shouldDefer && shouldDefer()) return;
       setBase(d.data, v);
       cb(d.data);
     }, (err)=>{ console.warn('State listener stopped', err); if(onError) onError(err); });
