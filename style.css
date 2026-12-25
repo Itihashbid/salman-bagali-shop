@@ -1016,3 +1016,22 @@ body.banner-on main{ margin-top:var(--banner-h,0px); }
   body.banner-on main{ height:calc(100vh - var(--banner-h,0px)); height:calc(100dvh - var(--banner-h,0px)); }
   body.banner-on aside{ top:var(--banner-h,0px); height:calc(100vh - var(--banner-h,0px)); height:calc(100dvh - var(--banner-h,0px)); }
 }
+
+/* ================= CUSTOMER DETAIL (added) ================= */
+.cust-row{cursor:pointer}
+.cust-row:hover td{background:#f4f0e6}
+.cust-row td:first-child{font-weight:700;color:var(--green)}
+.cd-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.cd-head h2{margin:0 0 2px;font-size:22px}
+.cd-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}
+.cd-stat{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:#fff}
+.cd-stat .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.cd-stat .v{font-size:18px;font-weight:800;margin-top:2px}
+.cd-day{margin-top:16px}
+.cd-day>.dh{display:flex;justify-content:space-between;font-weight:800;padding:7px 10px;background:#f1ede2;border-radius:9px;font-size:13px}
+.cd-inv{border:1px solid var(--line);border-radius:12px;margin-top:8px;padding:10px 12px;background:#fff}
+.cd-inv .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px}
+.cd-inv table{width:100%;border-collapse:collapse;margin-top:6px;font-size:13px}
+.cd-inv th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:3px 6px;border-bottom:1px solid var(--line)}
+.cd-inv td{padding:4px 6px;border-bottom:1px dashed #eee}
+.cd-ret{color:#b4562f;font-size:12px;margin-top:4px}

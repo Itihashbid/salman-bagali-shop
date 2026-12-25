@@ -872,6 +872,85 @@ function expenseInRange(e, from, to){
   return true;
 }
 
+/* ===================== DASHBOARD FILTERS + STOCK FILTER ===================== */
+// Preferences are remembered on this device only.
+function _prefsLoad(key, def){ try{ const v = JSON.parse(localStorage.getItem(key) || 'null'); return Object.assign({}, def, v || {}); }catch(e){ return Object.assign({}, def); } }
+function _prefsSave(key, obj){ try{ localStorage.setItem(key, JSON.stringify(obj)); }catch(e){} }
+const DASH_DEFAULTS = { topCustBy:'money', topCustRange:'30', topProdRange:'0', dueSort:'amount' };
+function getDashPrefs(){ return _prefsLoad('sbpos_dash_prefs', DASH_DEFAULTS); }
+function onDashPref(key, val){ const p = getDashPrefs(); p[key] = String(val); _prefsSave('sbpos_dash_prefs', p); renderDashboard(); }
+function parseSaleDate(str){ const d = new Date(str); return isFinite(d.getTime()) ? d : null; }
+function startOfToday(){ const d = new Date(); d.setHours(0,0,0,0); return d; }
+// sales made in the last `days` days (today counts as day 1); days = 0 means all time
+function salesInLastDays(days){
+  days = +days || 0;
+  if(!days) return state.sales || [];
+  const cutoff = startOfToday(); cutoff.setDate(cutoff.getDate() - days + 1);
+  return (state.sales || []).filter(s => { const d = parseSaleDate(s.date); return d && d >= cutoff; });
+}
+// since when does this customer owe? = date of his oldest invoice that is still unpaid (falls back to the first credit line in the ledger)
+function dueSinceOf(c){
+  const open = (state.sales || []).find(s => s.customer === c.name && (+s.due || 0) > 0);
+  let d = open ? parseSaleDate(open.date) : null;
+  let label = open ? open.date : '';
+  if(!d){
+    const l = (state.ledger || []).find(x => x.customer === c.name && (+x.debit || 0) > (+x.credit || 0));
+    if(l){ d = parseSaleDate(l.date); label = l.date; }
+  }
+  if(!d) return { days:null, label:'' };
+  const days = Math.max(0, Math.round((startOfToday() - d) / 86400000));
+  return { days, label };
+}
+function daysLabel(n){ return n === 0 ? 'Today' : (n === 1 ? '1 day' : n + ' days'); }
+
+// ---- stock filter on the Products screen (Low Stock "View all" opens it) ----
+function productTotalStock(p){
+  return (p.productType==='variable' && Array.isArray(p.variations) && p.variations.length) ? p.variations.reduce((a,v)=>a+(+v.stock||0),0) : (+p.stock||0);
+}
+function getStockPrefs(){ return _prefsLoad('sbpos_stock_filter', { mode:'all', limit:'' }); }
+// "low" = stock at or below the limit typed in the Products screen; empty limit = each product's own Low Stock Alert (default 5)
+function lowThresholdOf(p){
+  const lim = getStockPrefs().limit;
+  if(lim !== '' && lim !== null && isFinite(+lim)) return +lim;
+  return (p.lowStockAlert !== undefined && p.lowStockAlert !== null) ? +p.lowStockAlert : 5;
+}
+function productPassesStockFilter(p){
+  const mode = getStockPrefs().mode, t = productTotalStock(p);
+  if(mode === 'out') return t <= 0;
+  if(mode === 'low') return t <= lowThresholdOf(p);
+  return true;
+}
+function getVisibleProducts(){
+  const mode = getStockPrefs().mode;
+  const list = (state.products || []).filter(productPassesStockFilter);
+  if(mode !== 'all') list.sort((a,b)=> productTotalStock(a) - productTotalStock(b));   // emptiest first
+  return list;
+}
+function syncStockFilterUI(){
+  const pr = getStockPrefs();
+  const sel = document.getElementById('stockFilter'); if(sel) sel.value = pr.mode;
+  const wrap = document.getElementById('stockLimitWrap'); if(wrap) wrap.style.display = pr.mode === 'low' ? '' : 'none';
+  const lim = document.getElementById('stockLimit'); if(lim && document.activeElement !== lim) lim.value = pr.limit;
+  setText('stockFilterCount', pr.mode === 'all' ? '' : 'Showing ' + getVisibleProducts().length + ' of ' + (state.products || []).length + ' products');
+}
+function onStockFilterChange(){
+  const pr = getStockPrefs(); const sel = document.getElementById('stockFilter');
+  pr.mode = sel ? sel.value : 'all'; _prefsSave('sbpos_stock_filter', pr);
+  renderProductsTable(); renderDashboard();
+}
+function onStockLimitChange(){
+  const pr = getStockPrefs(); const el = document.getElementById('stockLimit');
+  pr.limit = (el && el.value !== '' && isFinite(+el.value) && +el.value >= 0) ? String(Math.floor(+el.value)) : '';
+  _prefsSave('sbpos_stock_filter', pr);
+  renderProductsTable(); renderDashboard();
+}
+// Dashboard → Low Stock → "View all": the Products screen showing only the products that are running low
+function openLowStock(){
+  const pr = getStockPrefs(); pr.mode = 'low'; _prefsSave('sbpos_stock_filter', pr);
+  const ps = document.getElementById('productSearch'); if(ps) ps.value = '';
+  show('products');
+  renderProductsTable();
+}
 function renderDashboard(){
   const today = todayStr();
   const todaySales = salesTotalOnDate(today);   // today's sales minus goods returned today
@@ -895,7 +974,9 @@ function renderDashboard(){
   setText('statCashBalance', fmt(cashBalance));
 
   const withTotalStock = state.products.map(p=>({p, total: (p.productType==='variable' && Array.isArray(p.variations) && p.variations.length) ? p.variations.reduce((a,v)=>a+(+v.stock||0),0) : (+p.stock||0)}));
-  const lowStock = withTotalStock.filter(x=>x.total<=(x.p.lowStockAlert!==undefined && x.p.lowStockAlert!==null ? x.p.lowStockAlert : 5)).sort((a,b)=>a.total-b.total).slice(0,5);
+  const lowAll = withTotalStock.filter(x=>x.total<=lowThresholdOf(x.p)).sort((a,b)=>a.total-b.total);
+  setText('lowStockCount', lowAll.length ? '(' + lowAll.length + ')' : '');
+  const lowStock = lowAll.slice(0,5);
   document.getElementById('lowStockRows').innerHTML = lowStock.length ? lowStock.map(x=>
     `<div class="row"><div class="rowleft"><div class="ico">${productIconHTML(x.p, 22)}</div><div><b>${escapeHtml(x.p.name)}</b><div class="sub">Only ${x.total} pcs</div></div></div><span class="danger">${x.total}</span></div>`
   ).join('') : `<div class="sub" style="padding:15px 0">No low-stock products</div>`;
@@ -905,13 +986,24 @@ function renderDashboard(){
     `<div class="row"><div><b>${escapeHtml(s.invoice)} · ${escapeHtml(s.customer)}</b><div class="sub">${escapeHtml(s.time)} · ${s.items.reduce((a,i)=>a+i.qty,0)} items</div></div><b>${fmt(s.total)}</b></div>`
   ).join('') : `<div class="sub" style="padding:15px 0">No sales yet</div>`;
 
-  const dueList = [...dueCustomers].sort((a,b)=>b.due-a.due).slice(0,5);
-  document.getElementById('dueCustomersRows').innerHTML = dueList.length ? dueList.map(c=>
-    `<div class="row"><b>${escapeHtml(c.name)}</b><b class="danger">${fmt(c.due)}</b></div>`
-  ).join('') : `<div class="sub" style="padding:15px 0">No dues</div>`;
+  const dp = getDashPrefs();
+  const dueSel = document.getElementById('dueSort'); if(dueSel) dueSel.value = dp.dueSort;
+  const dueRows = dueCustomers.map(c=>({ c, due: +c.due || 0, since: dueSinceOf(c) }));
+  dueRows.sort(dp.dueSort === 'oldest'
+    ? (a,b)=> ((b.since.days === null ? -1 : b.since.days) - (a.since.days === null ? -1 : a.since.days)) || (b.due - a.due)
+    : (a,b)=> b.due - a.due);
+  const dueTotal = r2(dueRows.reduce((a,x)=>a+x.due,0));
+  document.getElementById('dueCustomersRows').innerHTML = dueRows.length
+    ? `<div class="sub" style="padding:2px 0 8px">Total due <b class="danger">${fmt(dueTotal)}</b> · ${dueRows.length} customer(s)</div>` + dueRows.slice(0,10).map(x=>{
+        const d = x.since.days;
+        const tone = d === null ? '' : (d >= 60 ? 'color:#b42318' : (d >= 30 ? 'color:#c2620a' : 'color:var(--muted)'));
+        return `<div class="row" style="cursor:pointer" onclick="openCustomerDetail('${escapeJsAttr(x.c.id)}')"><div><b>${escapeHtml(x.c.name)}</b><div class="sub" style="${tone}">${d === null ? 'since —' : '⏳ ' + daysLabel(d) + ' · since ' + escapeHtml(x.since.label)}</div></div><b class="danger">${fmt(x.due)}</b></div>`;
+      }).join('')
+    : `<div class="sub" style="padding:15px 0">No dues</div>`;
 
   const prodAgg = {};
-  state.sales.forEach(s=>{
+  const tpSel = document.getElementById('topProdRange'); if(tpSel) tpSel.value = dp.topProdRange;
+  salesInLastDays(dp.topProdRange).forEach(s=>{
     s.items.forEach(i=>{
       const k = i.id || ('name:' + i.name); // [ফিক্স #9] ID দিয়ে group — একই নামের ভিন্ন পণ্য মিশে যাবে না
       if(!prodAgg[k]) prodAgg[k] = {name:i.name, qty:0};
@@ -924,15 +1016,25 @@ function renderDashboard(){
   ).join('') : `<div class="sub" style="padding:15px 0">No sales yet</div>`;
 
   const custAgg = {};
-  state.sales.forEach(s=>{
+  salesInLastDays(dp.topCustRange).forEach(s=>{
     if(!s.customer || s.customer === 'Walk-in Customer') return;
-    if(!custAgg[s.customer]) custAgg[s.customer] = {name:s.customer, total:0};
-    custAgg[s.customer].total += s.total;
+    const g = custAgg[s.customer] || (custAgg[s.customer] = {name:s.customer, money:0, qty:0, invoices:0});
+    g.money += (+s.total || 0);
+    g.qty += (s.items || []).reduce((a,i)=>a+(+i.qty||0), 0);
+    g.invoices++;
   });
-  const topCustomers = Object.values(custAgg).sort((a,b)=>b.total-a.total).slice(0,10);
-  document.getElementById('topCustomersRows').innerHTML = topCustomers.length ? topCustomers.map((c,i)=>
-    `<div class="row"><div class="rowleft"><div class="ico">${i+1}</div><div><b>${escapeHtml(c.name)}</b></div></div><b>${fmt(c.total)}</b></div>`
-  ).join('') : `<div class="sub" style="padding:15px 0">No customers yet</div>`;
+  const byQty = dp.topCustBy === 'qty';
+  const cbSel = document.getElementById('topCustBy'); if(cbSel) cbSel.value = dp.topCustBy;
+  const crSel = document.getElementById('topCustRange'); if(crSel) crSel.value = dp.topCustRange;
+  const topCustomers = Object.values(custAgg).filter(c=> byQty ? c.qty > 0 : c.money > 0)
+    .sort((a,b)=> byQty ? (b.qty - a.qty) || (b.money - a.money) : (b.money - a.money) || (b.qty - a.qty)).slice(0,10);
+  const custIdByName = {}; state.customers.forEach(c=>{ custIdByName[c.name] = c.id; });
+  document.getElementById('topCustomersRows').innerHTML = topCustomers.length ? topCustomers.map((c,i)=>{
+    const main = byQty ? c.qty + ' pcs' : fmt(r2(c.money));
+    const sub = (byQty ? fmt(r2(c.money)) : c.qty + ' pcs') + ' · ' + c.invoices + ' invoice(s)';
+    const id = custIdByName[c.name];
+    return `<div class="row" ${id ? `style="cursor:pointer" onclick="openCustomerDetail('${escapeJsAttr(id)}')"` : ''}><div class="rowleft"><div class="ico">${i+1}</div><div><b>${escapeHtml(c.name)}</b><div class="sub">${escapeHtml(sub)}</div></div></div><b>${main}</b></div>`;
+  }).join('') : `<div class="sub" style="padding:15px 0">No customer purchases in this period</div>`;
 
   renderSalesOverviewChart();
 }
@@ -1714,10 +1816,11 @@ function renderProductsTable(){
   }
   if(wrap) wrap.style.display = '';
   if(grid) grid.style.display = 'none';
-  body.innerHTML = state.products.map(p=>{
+  syncStockFilterUI();
+  body.innerHTML = getVisibleProducts().map(p=>{
     const isVariable = p.productType==='variable' && Array.isArray(p.variations) && p.variations.length;
     const totalStock = isVariable ? p.variations.reduce((a,v)=>a+(+v.stock||0),0) : p.stock;
-    const lowThreshold = (p.lowStockAlert!==undefined && p.lowStockAlert!==null) ? p.lowStockAlert : 5;
+    const lowThreshold = lowThresholdOf(p);
     const statusHtml = totalStock<=lowThreshold ? `<span class="danger">Low stock</span>` : `<span class="pill">In stock</span>`;
     const metaBits = [p.category, p.brand, p.unit].filter(Boolean).join(' · ');
     const nameCell = `${productIconHTML(p, 26)} ${escapeHtml(p.name)}${isVariable?` <span class="pill">${p.variations.length} variants</span>`:''}${metaBits?`<div class="sub">${escapeHtml(metaBits)}</div>`:''}`;
@@ -1729,7 +1832,7 @@ function renderProductsTable(){
       <td>${nameCell}</td><td>${skuCell}</td><td>${purchaseCell}</td><td>${sellCell}</td><td>${totalStock}</td><td>${statusHtml}</td>
       <td style="white-space:nowrap"><button class="link" onclick="openEditProduct('${p.id}')">Edit</button> <button class="link" data-feat="barcodePrint" onclick="printBarcodeLabel('${p.id}')">🏷️ Label</button> <button class="link danger" onclick="deleteProduct('${p.id}')">Delete</button></td>
     </tr>`;
-  }).join('');
+  }).join('') || `<tr><td colspan="7" class="sub" style="text-align:center;padding:22px 0">${getStockPrefs().mode === 'all' ? 'No products yet.' : 'No products match this stock filter. 🎉'}</td></tr>`;
 }
 function filterProductsTable(){
   const q = document.getElementById('productSearch').value.toLowerCase();
@@ -1755,10 +1858,11 @@ function renderProductCards(){
   if(!grid) return;
   const view = getProductView();
   grid.className = 'pcard-grid pv-' + view;
-  grid.innerHTML = state.products.map(p=>{
+  syncStockFilterUI();
+  grid.innerHTML = getVisibleProducts().map(p=>{
     const isVariable = p.productType==='variable' && Array.isArray(p.variations) && p.variations.length;
     const totalStock = isVariable ? p.variations.reduce((a,v)=>a+(+v.stock||0),0) : p.stock;
-    const low = (p.lowStockAlert!==undefined && p.lowStockAlert!==null) ? p.lowStockAlert : 5;
+    const low = lowThresholdOf(p);
     const isLow = totalStock <= low;
     const sell = isVariable ? (fmt(Math.min(...p.variations.map(v=>+v.sell||0))) + '–' + fmt(Math.max(...p.variations.map(v=>+v.sell||0)))) : fmt(p.sell);
     const purchase = isVariable ? '' : fmt(p.purchase);
@@ -1776,7 +1880,7 @@ function renderProductCards(){
       <div class="pcard-stock ${isLow?'low':'ok'}">${view==='small' ? totalStock : (isLow ? 'Low stock' : 'In stock')}</div>
       ${view==='large' ? `<div class="pcard-actions" onclick="event.stopPropagation()"><button class="link" onclick="openEditProduct('${escapeJsAttr(p.id)}')">Edit</button><button class="link" data-feat="barcodePrint" onclick="printBarcodeLabel('${escapeJsAttr(p.id)}')">🏷️ Label</button><button class="link danger" onclick="deleteProduct('${escapeJsAttr(p.id)}')">Delete</button></div>` : ''}
     </div>`;
-  }).join('') || '<div class="sub" style="padding:20px">No products yet.</div>';
+  }).join('') || `<div class="sub" style="padding:20px">${getStockPrefs().mode === 'all' ? 'No products yet.' : 'No products match this stock filter. 🎉'}</div>`;
 }
 let _editingProductId = null;
 let _variationRowSeq = 0;
@@ -3903,43 +4007,64 @@ function enforceAccessPolicy(){
 }
 /* ===================== CENTERED NOTICE POP-UPS (updates) ===================== */
 // One calm pop-up in the middle of the screen that everybody reads once. It does not close by clicking outside.
-const APP_VERSION = '2026.12.23';
-const RELEASE_NOTES = {
-  icon: '🎉',
-  title: 'সফটওয়্যার আপডেট হয়েছে',
-  intro: 'এই আপডেটে নতুন যা যা যোগ হয়েছে:',
-  lines: [
-    'ইন্টারনেট ছাড়াও কাজ: একবার লগইন করার পর নেট না থাকলেও বিক্রি, রিটার্ন, ক্রয়, খরচ সবই চলবে। সব কাজ ডিভাইসে সেভ থাকবে, নেট এলে নিজে থেকে আপলোড হবে। চাইলে "📲 Install app" বাটনে চেপে অ্যাপ হিসেবেও ইনস্টল করা যাবে।',
-    'গ্রাহকের নামে ক্লিক করলে তার সব কেনাকাটার বিস্তারিত দেখা যাবে — কোন তারিখে, কোন ইনভয়েসে, কোন পণ্য কত করে নিয়েছে।',
-    'গ্রাহক যোগ করতে এখন শুধু নাম অথবা শুধু ফোন নম্বর দিলেই হবে।',
-    'ভুল করে বিক্রি হয়ে গেলে "Void" দিয়ে বাতিল করা যাবে (কারণ লিখে)। বাতিল বিক্রি হিসাব থেকে বাদ যাবে, তালিকা আলাদা থাকবে।',
-    'সব সার্চ বক্সে Enter চাপলে সার্চ হবে। গ্রাহক, বাকি-খাতা, সরবরাহকারী ও ক্রয়ের পাতায় নতুন সার্চ বক্স।',
-    'সরবরাহকারীর বাকি, লয়ালটি পয়েন্ট ব্যবহার, আর কার্টে প্রতিটি পণ্যের জন্য স্পষ্ট "Discount" বাটন যোগ হয়েছে।',
-    'Pay চাপার পর রিসিট আরও দ্রুত আসবে, আর বারকোড স্ক্যান করলে ভুল করে বিক্রি হয়ে যাওয়া বন্ধ হয়েছে।'
-  ]
-};
 function noticeLinesFrom(text){
   return String(text || '').split(/\r?\n/).map(l => l.replace(/^\s*[-•*✔✅▪●]+\s*/, '').trim()).filter(Boolean);
 }
+let _noticeOpen = false;
+let _annTimer = null;
+function _ensureNoticeStyle(){
+  if(document.getElementById('ntStyle')) return;
+  const st = document.createElement('style'); st.id = 'ntStyle';
+  st.textContent = `
+.nt-overlay{position:fixed;inset:0;z-index:3000;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box;background:rgba(18,32,28,.58);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);animation:ntFade .2s ease-out}
+.nt-card{width:min(470px,100%);max-height:min(86vh,640px);display:flex;flex-direction:column;background:#fffdf9;border-radius:24px;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.35),0 0 0 1px rgba(185,155,97,.35);animation:ntIn .32s cubic-bezier(.2,.9,.3,1.2);font-family:inherit;color:#2a2721}
+.nt-head{position:relative;flex:none;padding:30px 24px 24px;text-align:center;color:#fff;background:linear-gradient(135deg,#174d42 0%,#1f6b5b 60%,#2a7d6a 100%)}
+.nt-head::after{content:"";position:absolute;left:0;right:0;bottom:0;height:4px;background:linear-gradient(90deg,#b99b61,#e7d3a0,#b99b61)}
+.nt-badge{width:66px;height:66px;margin:0 auto 12px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:32px;line-height:1;background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 2px rgba(255,255,255,.35)}
+.nt-title{margin:0;font-size:21px;font-weight:800;line-height:1.4}
+.nt-intro{margin:6px 0 0;font-size:13.5px;opacity:.9}
+.nt-body{padding:18px 22px 6px;overflow-y:auto}
+.nt-list{list-style:none;margin:0;padding:0}
+.nt-list li{display:flex;gap:11px;align-items:flex-start;padding:11px 12px;margin-bottom:8px;border-radius:14px;background:#f8f4ea;font-size:14.5px;line-height:1.65}
+.nt-list li::before{content:"✓";flex:none;width:22px;height:22px;margin-top:2px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#174d42;color:#fff;font-size:13px;font-weight:800}
+.nt-foot{flex:none;padding:12px 22px 22px}
+.nt-btn{width:100%;border:0;cursor:pointer;padding:14px 18px;border-radius:14px;font-size:16px;font-weight:800;color:#fff;background:linear-gradient(135deg,#174d42,#1f6b5b);box-shadow:0 8px 20px rgba(23,77,66,.32);transition:transform .08s,box-shadow .15s}
+.nt-btn:hover{box-shadow:0 10px 26px rgba(23,77,66,.42)}
+.nt-btn:active{transform:scale(.985)}
+@keyframes ntFade{from{opacity:0}to{opacity:1}}
+@keyframes ntIn{from{opacity:0;transform:translateY(18px) scale(.96)}to{opacity:1;transform:none}}`;
+  document.head.appendChild(st);
+}
+// The pop-up's HTML (every piece of text is escaped).
+function buildNoticeHTML(opts){
+  const items = (opts.lines || []).map(l => '<li><span>' + escapeHtml(l) + '</span></li>').join('');
+  return '<div class="nt-card" role="dialog" aria-modal="true">'
+    + '<div class="nt-head"><div class="nt-badge">' + escapeHtml(opts.icon || '🎉') + '</div>'
+    + '<h2 class="nt-title">' + escapeHtml(opts.title || '') + '</h2>'
+    + (opts.intro ? '<p class="nt-intro">' + escapeHtml(opts.intro) + '</p>' : '') + '</div>'
+    + (items ? '<div class="nt-body"><ul class="nt-list">' + items + '</ul></div>' : '')
+    + '<div class="nt-foot"><button type="button" class="nt-btn">' + escapeHtml(opts.okLabel || 'ঠিক আছে, বুঝেছি') + '</button></div></div>';
+}
+// One calm pop-up in the middle of the screen. It is shown only when the Super Admin sends an "Update notice"
+// (Admin Panel → Announcements); it does not close by clicking outside, so everybody reads it.
 function showNoticePopup(opts){
   return new Promise(resolve=>{
+    _ensureNoticeStyle();
     const old = document.getElementById('noticePopup'); if(old) old.remove();
     const wrap = document.createElement('div');
-    wrap.id = 'noticePopup'; wrap.className = 'modal show'; wrap.style.zIndex = '3000';
-    const items = (opts.lines || []).map(l => '<li>' + escapeHtml(l) + '</li>').join('');
-    wrap.innerHTML = '<div class="receiptWrap notice-card" role="dialog" aria-modal="true">'
-      + '<div class="notice-ic">' + escapeHtml(opts.icon || '🎉') + '</div>'
-      + '<h2>' + escapeHtml(opts.title || '') + '</h2>'
-      + (opts.intro ? '<p class="notice-intro">' + escapeHtml(opts.intro) + '</p>' : '')
-      + '<ul class="notice-list">' + items + '</ul>'
-      + '<button type="button" class="btn primary notice-ok">' + escapeHtml(opts.okLabel || 'ঠিক আছে, বুঝেছি') + '</button></div>';
+    wrap.id = 'noticePopup'; wrap.className = 'nt-overlay';
+    wrap.innerHTML = buildNoticeHTML(opts);
     document.body.appendChild(wrap);
-    wrap.querySelector('.notice-ok').addEventListener('click', ()=>{ wrap.remove(); resolve(); });
+    _noticeOpen = true;
+    wrap.querySelector('.nt-btn').addEventListener('click', ()=>{ wrap.remove(); _noticeOpen = false; resolve(); });
   });
 }
-function showReleaseNotesOnce(){
-  try{ if(localStorage.getItem('sbpos_seen_version') === APP_VERSION) return; }catch(e){}
-  showNoticePopup(RELEASE_NOTES).then(()=>{ try{ localStorage.setItem('sbpos_seen_version', APP_VERSION); }catch(e){} });
+// Super Admin: see exactly how the pop-up will look before sending it
+function previewAnnouncement(){
+  const title = (document.getElementById('anTitle') || {}).value || '';
+  const msg = (document.getElementById('anMsg') || {}).value || '';
+  if(!title.trim()){ showAlertDialog('আগে একটি শিরোনাম লিখুন। (Write a title first.)', {icon:'⚠️'}); return; }
+  showNoticePopup({ icon:'🎉', title: title.trim(), lines: noticeLinesFrom(msg), okLabel:'ঠিক আছে, বুঝেছি' });
 }
 async function loadAnnouncements(){
   try{
@@ -3954,6 +4079,7 @@ async function loadAnnouncements(){
     renderBanners();
     (async () => {
       for(const a of popups){
+        if(_noticeOpen) break;           // one at a time; the next check shows the rest
         await showNoticePopup({ icon:'🎉', title: a.title || 'নতুন আপডেট', lines: noticeLinesFrom(a.message) });
         dismissAnnouncement(a.id);
       }
@@ -4214,12 +4340,12 @@ async function initAfterAuth(user){
     _offlineStart = offlineStart;
     if(offlineStart){ _netDown = true; if(_localDirty) markUnsaved(); }
     loadAppPolicy();                 // expiry rules, maintenance, announcements (non-blocking)
+    if(!_annTimer && user.uid !== SUPER_ADMIN_UID){ _annTimer = setInterval(()=>{ if(navigator.onLine !== false && !_offlineStart && currentShopId) loadAnnouncements(); }, 600000); }   // a new Update notice reaches open screens within ~10 minutes
     logRegularAction('Login', offlineStart ? 'User logged in (offline mode)' : 'User logged in successfully');
     refillInvoicePool();             // [স্পিড ফিক্স] প্রথম বিক্রির আগেই Invoice নম্বর রেডি (offline হলে নিজে থেকেই বাদ)
     setTimeout(optimizeStoredImages, 4000);
     setTimeout(checkDeviceClock, 2500);
     setTimeout(promptImageMigration, 3500);   // পুরনো প্রোডাক্ট ছবি থাকলে ব্যাকআপসহ সরানোর অফার
-    setTimeout(showReleaseNotesOnce, 1500);
     if(!offlineStart){
       if(recovered){ await save(); }          // upload + merge the work that was waiting on this device
       startStateWatcher();
@@ -7941,7 +8067,7 @@ async function openAnnounceModal(ids){
   <div class="sm-card"><h3>✍️ Message</h3>
     <div class="sm-grid">
       <div class="field full"><label>Title</label><input id="anTitle" placeholder="e.g. Maintenance tonight"></div>
-      <div class="field full"><label>Message</label><textarea id="anMsg" placeholder="What should the shops know?"></textarea></div>
+      <div class="field full"><label>Message (for an Update notice: write in Bangla, one line = one point)</label><textarea id="anMsg" rows="6" placeholder="যেমন:&#10;- ইন্টারনেট ছাড়াও কাজ করা যাবে&#10;- গ্রাহকের নামে ক্লিক করলে বিস্তারিত দেখা যাবে&#10;- সব সার্চে Enter কাজ করবে"></textarea></div>
     </div></div>
   <div class="sm-card"><h3>🎯 Style &amp; audience</h3>
     ${optCards('anLevel', [{v:'info', icon:'ℹ️', t:'Information', d:'Green banner'}, {v:'warning', icon:'⚠️', t:'Warning', d:'Yellow banner'}, {v:'update', icon:'🎉', t:'Update notice', d:'Centered pop-up everyone reads once (write in Bangla; one line = one point)'}], 'info')}
@@ -7949,7 +8075,7 @@ async function openAnnounceModal(ids){
       <div class="field"><label>Send to</label><select id="anTarget"><option value="all">All shops</option>${n ? `<option value="shops" selected>The ${n} selected shop(s)</option>` : ''}</select></div>
       <div class="field"><label>Show for (days)</label><input type="number" id="anDays" min="1" max="90" value="7"></div>
     </div></div>
-  <div class="sm-actions"><button class="btn primary" onclick="sendAnnouncement()">📢 Send</button></div>
+  <div class="sm-actions"><button class="btn" onclick="previewAnnouncement()">👁 Preview pop-up</button> <button class="btn primary" onclick="sendAnnouncement()">📢 Send</button></div>
   <div class="sm-card"><h3>📜 Sent announcements</h3><div id="anList" class="sub">Loading…</div></div>`;
   loadAnnouncementList();
 }
