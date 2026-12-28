@@ -557,6 +557,7 @@ function hydrateStateDefaults(s){
   }
 }
 async function resetDemoData(){
+  if(!needFeature('settings.reset')) return;
   const ok = await showConfirmDialog('Delete all data and start fresh with an empty shop? This action cannot be undone.', {danger:true, icon:'⚠️', okLabel:'Yes, delete everything', title:'Delete All Data'});
   if(!ok) return;
   state = emptyState();
@@ -589,7 +590,7 @@ function show(id, el){
   document.getElementById('pageTitle').textContent = titles[id] || id;
   if(id==='dashboard') renderDashboard();
   if(id==='pos') {
-    resetPOSExtras();
+    if(cart.length) renderCart(); else resetPOSExtras();   // coming back to a sale in progress keeps it exactly as it was
     // POS স্ক্রিনে ঢোকা মাত্রই সার্চ বক্সে ফোকাস চলে যাবে
     setTimeout(() => {
       const searchBox = document.getElementById('search');
@@ -608,6 +609,24 @@ function show(id, el){
   if(id==='history') renderSalesHistory(true);
   { const sc = document.getElementById(id); if(sc) sc.scrollTop = 0; }   // the screen (not the page) scrolls now
   window.scrollTo(0,0);
+}
+// A sale that is being entered (bill discount, VAT, payment boxes, customer, points) must survive any screen redraw — a live update
+// from another device, adding a customer, etc. Only a NEW sale (after payment, empty cart, login) starts from the defaults.
+let _posResetPending = true;
+function snapshotPOSInputs(){
+  const g = id => { const e = document.getElementById(id); return e ? e.value : undefined; };
+  const snap = { discountValue:g('discountValue'), discountType:g('discountType'), vatPercent:g('vatPercent'), posPointsUse:g('posPointsUse'), posCustomer:g('posCustomer'), pay:{}, payAuto:_payAuto, pointsFor:_pointsForCustomer };
+  PAYMENT_METHODS.forEach(m => { snap.pay[m.inputId] = g(m.inputId); });
+  return snap;
+}
+function restorePOSInputs(snap){
+  if(!snap) return;
+  const set = (id, v) => { if(v === undefined) return; const e = document.getElementById(id); if(e) e.value = v; };
+  set('discountValue', snap.discountValue); set('discountType', snap.discountType); set('vatPercent', snap.vatPercent); set('posPointsUse', snap.posPointsUse);
+  PAYMENT_METHODS.forEach(m => set(m.inputId, snap.pay[m.inputId]));
+  const sel = document.getElementById('posCustomer');
+  if(sel && snap.posCustomer !== undefined && Array.from(sel.options || []).some(o => o.value === snap.posCustomer)) sel.value = snap.posCustomer;
+  _payAuto = snap.payAuto; _pointsForCustomer = snap.pointsFor;
 }
 function resetPOSExtras(){
   const dv = document.getElementById('discountValue');
@@ -657,6 +676,7 @@ function renderPaymentMethodsList(){
   `).join('') : '<div class="sub" style="padding:10px 0">No payment methods added.</div>';
 }
 async function openAddPaymentMethod(){
+  if(!needFeature('settings.paymentMethods')) return;
   const data = await showPromptDialog('Payment method details (format: Label|Icon|Key)', 'Rocket|🚀|rocket', {
     title: 'Add Payment Method',
     hint: 'Example: Rocket|🚀|rocket'
@@ -915,13 +935,14 @@ function lowThresholdOf(p){
   return (p.lowStockAlert !== undefined && p.lowStockAlert !== null) ? +p.lowStockAlert : 5;
 }
 function productPassesStockFilter(p){
+  if(!featureOn('products.stockFilter')) return true;
   const mode = getStockPrefs().mode, t = productTotalStock(p);
   if(mode === 'out') return t <= 0;
   if(mode === 'low') return t <= lowThresholdOf(p);
   return true;
 }
 function getVisibleProducts(){
-  const mode = getStockPrefs().mode;
+  const mode = featureOn('products.stockFilter') ? getStockPrefs().mode : 'all';
   const list = (state.products || []).filter(productPassesStockFilter);
   if(mode !== 'all') list.sort((a,b)=> productTotalStock(a) - productTotalStock(b));   // emptiest first
   return list;
@@ -1119,14 +1140,14 @@ function addToCart(key){
     // মূল প্রোডাক্ট থেকে অটো ডিসকাউন্টের মান নেওয়া হচ্ছে
     const basePrice = p.sell;
     let finalPrice = basePrice;
-    if (featureOn('discount') && p.autoDiscountType === 'percent') {
+    if (featureOn('discount.offers') && p.autoDiscountType === 'percent') {
       finalPrice = basePrice * (1 - (p.autoDiscountValue / 100));
-    } else if (featureOn('discount') && p.autoDiscountType === 'amount') {
+    } else if (featureOn('discount.offers') && p.autoDiscountType === 'amount') {
       finalPrice = Math.max(0, basePrice - p.autoDiscountValue);
     }
 
     // গ্লোবাল অফার (Settings > Offers & Discounts থেকে, সব পণ্যে প্রযোজ্য)
-    const activeOffer = featureOn('discount') ? getActiveOfferForDate() : null;
+    const activeOffer = featureOn('discount.offers') ? getActiveOfferForDate() : null;
     if (activeOffer && activeOffer.type) {
       if (activeOffer.type === 'percent') {
         finalPrice = finalPrice * (1 - (activeOffer.value / 100));
@@ -1156,7 +1177,10 @@ function addToCart(key){
 // (0.1 + 0.2 = 0.30000000000000004) can never build up into wrong totals, fake dues or mismatched reports.
 function r2(n){ return Math.round((+n || 0) * 100 + (n < 0 ? -1e-9 : 1e-9)) / 100; }
 // an item discount can never be bigger than the item's own amount (a line must not go negative)
-function lineDisc(x){ return Math.min(Math.max(0, +x.disc || 0), r2(x.price * x.qty)); }
+function lineDisc(x){
+  if(!featureOn('discount')) return 0;   // discounts switched off for this shop: totals, cart and receipt all agree (no hidden discount)
+  return Math.min(Math.max(0, +x.disc || 0), r2(x.price * x.qty));
+}
 // A line discount entered as a percent (x.discPct) is converted to taka again whenever the quantity changes,
 // so 10% stays 10% of the whole line. The saved sale still stores only the taka amount (items[].disc).
 function recalcLineDisc(x){
@@ -1212,7 +1236,7 @@ function updatePointsBox(t){
 function computeTotals(){
   const subtotal = r2(cart.reduce((a,x)=>a + r2(x.price*x.qty - lineDisc(x)), 0));
   const discType = (document.getElementById('discountType')||{}).value || 'amount';
-  let discVal = featureOn('discount') ? (+((document.getElementById('discountValue')||{}).value) || 0) : 0;
+  let discVal = featureOn('discount.bill') ? (+((document.getElementById('discountValue')||{}).value) || 0) : 0;
   if(discVal<0) discVal = 0;
   let discountAmt = r2(discType==='percent' ? subtotal*discVal/100 : discVal);
   discountAmt = Math.max(0, Math.min(discountAmt, subtotal));
@@ -1220,7 +1244,7 @@ function computeTotals(){
   // loyalty points used on this bill (only for the customer they were typed for, never more than he has or than the bill)
   let pointsUsed = 0, pointsDiscount = 0;
   const _pc = posPointsCustomer(), _pv = loyaltyPointValue();
-  if(_pc && _pv > 0 && _pointsForCustomer === _pc.name){
+  if(_pc && _pv > 0 && _pointsForCustomer === _pc.name && featureOn('customers.points')){
     const wanted = Math.floor(+((document.getElementById('posPointsUse') || {}).value) || 0);
     pointsUsed = Math.max(0, Math.min(wanted, Math.floor(+_pc.points || 0), Math.floor(r2(subtotal - discountAmt) / _pv)));
     pointsDiscount = r2(pointsUsed * _pv);
@@ -1293,6 +1317,7 @@ function renderCart(){
   }
 }
 function quickPay(mode){
+  if(!needFeature('pos.quickPay')) return;
   _payAuto = false;
   const t = computeTotals();
   PAYMENT_METHODS.forEach(m=>{
@@ -1433,7 +1458,7 @@ async function openReceipt(){
   ensureCustomerPoints();
   if(customer !== 'Walk-in Customer'){
     const custForPoints = state.customers.find(c=>c.name===customer);
-    if(custForPoints){
+    if(custForPoints && featureOn('customers.points')){
       custForPoints.points = Math.max(0, (+custForPoints.points || 0) - (t.pointsUsed || 0)) + Math.floor(t.total / 100);
       _pointsBalance = custForPoints.points;
     }
@@ -1441,7 +1466,8 @@ async function openReceipt(){
   save();
   logRegularAction('Sale Completed', `Invoice: ${invoice}, Total: ${fmt(t.total)}`);
 
-  document.getElementById('receiptItems').innerHTML = cart.map(x=>`<div class="rline"><span>${escapeHtml(x.name)} ×${x.qty}</span><span>${fmt(r2(x.price*x.qty))}</span></div>` + ((x.disc||0) > 0 ? `<div class="rline"><span>&nbsp;&nbsp;− item discount</span><span>− ${fmt(r2(x.disc))}</span></div>` : '')).join('');
+  const _dmode = receiptDiscountMode();
+  document.getElementById('receiptItems').innerHTML = receiptItemsHTML(cart, _dmode);
   const metaEl = document.getElementById('receiptMeta');
   if(metaEl){
     let metaHtml = `Invoice: ${invoice}<br>Date: ${todayStr()} ${nowTime()}<br>Customer: ${escapeHtml(customer)}`;
@@ -1474,7 +1500,13 @@ async function openReceipt(){
     }
   }
   setText('rsub', fmt(t.subtotal));
-  setText('rdiscount', t.discountAmt>0 ? ('− ' + fmt(t.discountAmt)) : fmt(0));
+  setText('rdiscount', t.discountAmt > 0 ? discountLabel(t.discountAmt, t.subtotal, 0, _dmode) : fmt(0));
+  { // "You saved": every discount together (items + bill + points) — shown the way the shop chose
+    const gross = r2(cart.reduce((a,x)=>a + (+x.price||0)*(+x.qty||0), 0));
+    const saved = r2(cart.reduce((a,x)=>a + lineDisc(x), 0) + t.discountAmt);
+    const row = document.getElementById('rsavedRow');
+    if(row){ row.style.display = saved > 0 ? '' : 'none'; setText('rsaved', saved > 0 ? discountLabel(saved, gross, 0, _dmode).replace(/^−/, '') : ''); }
+  }
   setText('rvatLabel', `VAT (${t.vatPercent}%)`);
   setText('rvat', fmt(t.vatAmt));
   setText('rtotal', fmt(t.total));
@@ -1626,6 +1658,36 @@ async function takeInvoiceNumber(){
 function closeReceipt(){ document.getElementById('receiptModal').classList.remove('show'); focusScanBox(); }
 
 /* ===================== CATEGORIES / BRANDS / UNITS (master data) ===================== */
+/* ===== Receipt: item table and how a discount is shown =====
+   Setting "Show discount on the receipt as": amount (৳ saved) / percent (%) / both. The numbers themselves never change. */
+function fmtPct(p){ return String(+(Math.round((+p || 0) * 100) / 100)); }
+function receiptDiscountMode(){ const m = state.settings.receiptDiscountMode; return (m === 'percent' || m === 'both') ? m : 'amount'; }
+// text for a discount of `amount` taka taken off `base` taka (exactPct = the % the cashier typed, if any)
+function discountLabel(amount, base, exactPct, mode){
+  amount = r2(amount);
+  if(amount <= 0) return '';
+  const pct = (exactPct && exactPct > 0) ? exactPct : (base > 0 ? amount / base * 100 : 0);
+  if(mode === 'percent') return '−' + fmtPct(pct) + '%';
+  if(mode === 'both') return '−' + fmt(amount) + ' (' + fmtPct(pct) + '%)';
+  return '−' + fmt(amount);
+}
+function receiptItemsHTML(items, mode){
+  const cell = (al, extra) => 'style="text-align:' + al + ';padding:2px 0 0;' + (extra || '') + '"';
+  const rows = (items || []).map(x => {
+    const gross = r2((+x.price || 0) * (+x.qty || 0)), d = r2(x.disc || 0);
+    let html = '<tr><td ' + cell('left', 'padding-right:4px;word-break:break-word') + '>' + escapeHtml(x.name) + '</td>'
+      + '<td ' + cell('center') + '>' + escapeHtml(String(x.qty)) + '</td>'
+      + '<td ' + cell('right') + '>' + fmt(+x.price || 0) + '</td>'
+      + '<td ' + cell('right') + '>' + fmt(gross) + '</td></tr>';
+    if(d > 0) html += '<tr><td colspan="3" ' + cell('left', 'padding-left:10px;font-size:.92em') + '>Discount</td><td ' + cell('right', 'font-size:.92em') + '>' + escapeHtml(discountLabel(d, gross, +x.discPct, mode)) + '</td></tr>';
+    return html;
+  }).join('');
+  const th = al => 'style="text-align:' + al + ';padding:2px 0;border-bottom:1px dashed #111;font-weight:bold"';
+  return '<table style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:inherit">'
+    + '<colgroup><col style="width:40%"><col style="width:12%"><col style="width:23%"><col style="width:25%"></colgroup>'
+    + '<thead><tr><th ' + th('left') + '>Product</th><th ' + th('center') + '>Qty</th><th ' + th('right') + '>Price</th><th ' + th('right') + '>Total</th></tr></thead>'
+    + '<tbody>' + rows + '</tbody></table>';
+}
 function ensureMetaLists(){
   if(!Array.isArray(state.categories)) state.categories = [];
   if(!Array.isArray(state.brands)) state.brands = [];
@@ -2054,6 +2116,7 @@ function readVariationRows(){
   }).filter(v=>v.value);
 }
 function openAddProduct(){
+  if(!needFeature('products.add')) return;
   ensureMetaLists();
   _editingProductId = null;
   document.getElementById('productFormTitle').textContent = 'Add New Product';
@@ -2077,6 +2140,7 @@ function openAddProduct(){
   document.getElementById('productFormModal').classList.add('show');
 }
 function openEditProduct(id){
+  if(!needFeature('products.edit', true)) return;
   const p = state.products.find(x=>x.id===id);
   if(!p) return;
   ensureMetaLists();
@@ -2191,6 +2255,7 @@ async function saveProductForm(){
   closeProductFormModal(newId, payload.productType);
 }
 async function deleteProduct(id){
+  if(!needFeature('products.delete')) return;
   const hasHistory = state.sales.some(s=>s.items.some(i=>i.id && (i.id===id || String(i.id).startsWith(id+'::'))));
   const msg = hasHistory
     ? 'এই পণ্যটি আগে বিক্রি হয়েছে। ডিলিট করলে পুরনো সেলসের রিটার্নে এর স্টক আর ফেরত যাবে না। তবুও ডিলিট করবেন?'
@@ -2217,6 +2282,7 @@ async function deleteProduct(id){
 // Click a customer (anywhere on the row) to see everything: totals, due, points, every invoice by date with each product
 // separately, returns, payments received and the ledger.
 function openCustomerDetail(id){
+  if(!needFeature('customers.detail', true)) return;
   const c = state.customers.find(x=>x.id === id);
   const body = document.getElementById('customerDetailBody');
   if(!c || !body) return;
@@ -2282,7 +2348,7 @@ function renderCustomersTable(){
   const body = document.getElementById('customersTableBody');
   if(!body) return;
   body.innerHTML = state.customers.map(c=>`<tr class="cust-row" onclick="openCustomerDetail('${escapeJsAttr(c.id)}')" title="Click to see everything about this customer">
-    <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.mobile)}</td><td>${escapeHtml(c.address||'-')}</td><td>${fmt(c.totalPurchase)}</td><td class="danger">${fmt(c.due)}</td><td>${escapeHtml(c.lastPurchase)}</td><td>${Math.floor(+c.points || 0)}</td>
+    <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.mobile)}</td><td>${escapeHtml(c.address||'-')}</td><td>${fmt(c.totalPurchase)}</td><td class="danger">${fmt(c.due)}</td><td>${escapeHtml(c.lastPurchase)}</td><td class="col-points">${Math.floor(+c.points || 0)}</td>
     <td style="white-space:nowrap"><button class="link" onclick="event.stopPropagation();openEditCustomer('${escapeJsAttr(c.id)}')">Edit</button> <button class="link danger" onclick="event.stopPropagation();deleteCustomer('${escapeJsAttr(c.id)}')">Delete</button></td>
   </tr>`).join('');
   applyRowFilter('customerSearch', 'customersTableBody', true);
@@ -2296,6 +2362,7 @@ function customerNameFrom(v){
   return { name: nm || ph, phone: ph, usedPhoneAsName: !nm && !!ph };
 }
 function openAddCustomer(){
+  if(!needFeature('customers.add')) return;
   openFormModal('Add New Customer', [
     {id:'name', label:'Customer Name (or give a phone number)', value:''},
     {id:'mobile', label:'Phone Number (or give a name)', value:''},
@@ -2312,6 +2379,7 @@ function openAddCustomer(){
 }
 // POS থেকেই জরুরি নতুন কাস্টমার যোগ — সেভ হলে সাথে সাথে সিলেক্ট হয়ে যায়
 function openAddCustomerFromPOS(){
+  if(!needFeature('customers.add')) return;
   openFormModal('Add New Customer', [
     {id:'name', label:'Customer Name (or give a phone number)', value:''},
     {id:'mobile', label:'Phone Number (or give a name)', value:''},
@@ -2324,10 +2392,12 @@ function openAddCustomerFromPOS(){
     save(); renderCustomersTable(); renderPOSCustomers(); renderDashboard();
     const sel = document.getElementById('posCustomer');
     if(sel) sel.value = name;
+    onPosCustomerChanged();   // refresh points box etc. — the sale keeps its items, discounts and payment boxes
     showToast('✅ Customer added: ' + name);
   });
 }
 function openEditCustomer(id){
+  if(!needFeature('customers.edit')) return;
   const c = state.customers.find(x=>x.id===id);
   if(!c) return;
   openFormModal('Edit Customer', [
@@ -2352,6 +2422,7 @@ function openEditCustomer(id){
   });
 }
 async function deleteCustomer(id){
+  if(!needFeature('customers.delete')) return;
   const dueCust = state.customers.find(x=>x.id===id);
   if(dueCust && (+dueCust.due || 0) > 0.005){ showAlertDialog(`${dueCust.name} still owes ${fmt(dueCust.due)}. Collect the due first (Due / Ledger → Receive Payment), then delete the customer — otherwise that money disappears from your accounts.`, {icon:'⚠️', title:'Customer has a due'}); return; }
   const ok = await showConfirmDialog('Delete this customer?', {danger:true, title:'Delete Customer'});
@@ -2403,6 +2474,7 @@ function reconcileInvoiceDues(s){
   return changed;
 }
 function openReceivePayment(prefillName){
+  if(!needFeature('ledger.receive')) return;
   const dueCustomers = state.customers.filter(c=>c.due>0);
   if(!dueCustomers.length){ showAlertDialog('No customer currently has any due.', {icon:'👥'}); return; }
   openFormModal('Receive Payment', [
@@ -2431,6 +2503,7 @@ function openReceivePayment(prefillName){
 // The Cash Flow screen always read an "Opening Cash" entry, but nothing could create it (so it was always ৳0).
 // Only the shop owner can set it; setting it again replaces the old opening entry.
 function openSetOpeningCash(){
+  if(!needFeature('cash.opening')) return;
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
   if(currentRole !== 'Admin'){ showAlertDialog('Only the shop owner can set the opening cash.', {icon:'🚫'}); return; }
   const cur = state.cash.filter(c=>c.desc==='Opening Cash').reduce((a,c)=>a+(+c.amount||0),0);
@@ -2496,6 +2569,7 @@ async function quickAddSupplierInline(selectElId){
   }
 }
 function openAddSupplier(){
+  if(!needFeature('purchases.supplier')) return;
   openFormModal('Add New Supplier', [
     {id:'name', label:'Supplier Name', value:''},
     {id:'phone', label:'Phone Number', value:''},
@@ -2507,6 +2581,7 @@ function openAddSupplier(){
   });
 }
 function openEditSupplier(id){
+  if(!needFeature('purchases.supplier')) return;
   const s = state.suppliers.find(x=>x.id===id);
   if(!s) return;
   openFormModal('Edit Supplier', [
@@ -2526,6 +2601,7 @@ function openEditSupplier(id){
   });
 }
 async function deleteSupplier(id){
+  if(!needFeature('purchases.supplier')) return;
   const sup = state.suppliers.find(x=>x.id===id);
   if(sup && (+sup.due||0) > 0){
     showAlertDialog(`You still owe ${fmt(sup.due)} to this supplier. Pay the due first (💸 Pay), then delete.`, {icon:'⚠️', title:'Supplier Has Due'});
@@ -2583,6 +2659,7 @@ function allocateSupplierPayment(supplierId, amount){
   });
 }
 function openPaySupplier(id){
+  if(!needFeature('purchases.credit')) return;
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
   const sup = state.suppliers.find(x=>x.id===id);
   if(!sup) return;
@@ -2635,6 +2712,7 @@ function populatePurchaseFormModal(preserve){
   puProductChanged();
 }
 function openNewPurchase(){
+  if(!needFeature('purchases.new')) return;
   populatePurchaseFormModal();
   document.getElementById('purchaseFormModal').classList.add('show');
 }
@@ -2756,6 +2834,7 @@ function renderPurchaseReturnsTable(){
   </tr>`).join('') : `<tr><td colspan="6" class="sub" style="text-align:center;padding:20px 0">No purchase returns yet</td></tr>`;
 }
 async function processPurchaseReturn(id){
+  if(!needFeature('purchases.return')) return;
   const pur = state.purchases.find(x=>x.id===id);
   if(!pur) return;
   const product = findSellable(pur.productId);
@@ -3156,6 +3235,7 @@ function renderReports(){
   }
 }
 function exportSalesCSV(){
+  if(!needFeature('reports.export')) return;
   if(!state.sales.length){ showAlertDialog('No sales data available to export.'); return; }
   const cell = v => { v = csvFormulaSafe(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
   const methodCols = PAYMENT_METHODS.map(m=>cell(m.label)).join(',');
@@ -3182,6 +3262,7 @@ function fillSettingsForm(){
     if(el) el.value = s[map[id]] !== undefined ? s[map[id]] : (id==='settingVatPercent' || id==='settingDefaultDiscount' ? 0 : '');
   });
   const _vb = document.getElementById('settingVoidBy'); if(_vb) _vb.value = s.voidBy === 'manager' ? 'manager' : 'owner';
+  const _rd = document.getElementById('settingReceiptDiscount'); if(_rd) _rd.value = (s.receiptDiscountMode === 'percent' || s.receiptDiscountMode === 'both') ? s.receiptDiscountMode : 'amount';
   const symEl = document.getElementById('settingCurrencySymbol');
   if(symEl) symEl.value = s.currencySymbol || '৳';
   const placeEl = document.getElementById('settingCurrencyPlacement');
@@ -3211,6 +3292,7 @@ function toggleAutoPrintSetting(){
 }
 // reopen the last receipt (to print again or send on WhatsApp) — needed because auto-print does not show the receipt page
 function showLastReceipt(){
+  if(!needFeature('pos.lastReceipt')) return;
   if(!_lastSaleData){ showToast('No receipt yet in this session.', 'info'); return; }
   applyReceiptStyle();
   document.getElementById('receiptModal').classList.add('show');
@@ -3284,8 +3366,9 @@ function saveSettings(){
   state.settings.vatPercent = +document.getElementById('settingVatPercent').value || 0;
   { const _lp = (document.getElementById('settingLoyaltyPointValue') || {}).value;
     state.settings.loyaltyPointValue = (_lp === undefined || _lp === '') ? 1 : Math.max(0, parseFloat(_lp) || 0); }
-  { const _vb = document.getElementById('settingVoidBy');
-    state.settings.voidBy = (_vb && _vb.value === 'manager') ? 'manager' : 'owner'; }
+  { const _vb = document.getElementById('settingVoidBy'), _rd = document.getElementById('settingReceiptDiscount');
+    state.settings.voidBy = (_vb && _vb.value === 'manager') ? 'manager' : 'owner';
+    state.settings.receiptDiscountMode = (_rd && (_rd.value === 'percent' || _rd.value === 'both')) ? _rd.value : 'amount'; }
   state.settings.ownerName = document.getElementById('settingOwnerName').value;
   state.settings.footerNote = document.getElementById('settingFooterNote').value;
   state.settings.storeCode = document.getElementById('settingStoreCode').value;
@@ -3843,13 +3926,15 @@ async function exportAdminCSV(){
 
 /* ===================== INIT ===================== */
 function renderAll(){
+  const posSnap = _posResetPending ? null : snapshotPOSInputs();   // the sale being entered, if any
   ensureMetaLists();
   renderPaymentFields();
   applyBranding();
   renderDashboard();
   renderPOSGrid();
   renderPOSCustomers();
-  resetPOSExtras();
+  if(_posResetPending){ resetPOSExtras(); _posResetPending = false; }
+  else { restorePOSInputs(posSnap); renderCart(); }
   renderProductsTable();
   renderCustomersTable();
   renderLedgerTable();
@@ -4212,6 +4297,7 @@ async function doLogout(){
   currentPermissions = null;
   _lastAuthUser = null;
   _offlineStart = false; _netDown = false; _localDirty = false;
+  _posResetPending = true;
   window.Firebase.logout();
 }
 function getEffectiveScreens(){
@@ -4410,6 +4496,7 @@ function mapImportRow(row){
   return result;
 }
 async function handleExcelImport(event){
+  if(!needFeature('importExport.import')) return;
   if(!featureOn('importExport')) return; 
   const file = event.target.files[0];
   event.target.value = '';
@@ -4477,6 +4564,7 @@ async function handleExcelImport(event){
   }
 }
 function downloadProductTemplate(){
+  if(!needFeature('importExport.template')) return;
   if(!featureOn('importExport')) return;
   if(typeof XLSX === 'undefined'){ showAlertDialog('Library is loading, please try again in a moment.', {icon:'⏳'}); return; }
   const sample = [
@@ -4564,6 +4652,7 @@ function _readCustomSize(){
 }
 // Custom সাইজ একবার সেভ করলে পরে লিস্ট থেকে সরাসরি সিলেক্ট করা যায় (Firestore-এ সেভ হয়)
 function saveCustomLabelSize(silent){
+  if(!needFeature('barcodePrint.customSize')) return;
   const c = _readCustomSize();
   if(!c){ showAlertDialog('Width 20–210 mm এবং Height 15–297 mm এর মধ্যে দিন।', {icon:'⚠️', title:'Invalid Size'}); return null; }
   if(isImpersonating) return null;
@@ -4577,6 +4666,7 @@ function saveCustomLabelSize(silent){
   return key;
 }
 async function deleteSavedLabelSize(){
+  if(!needFeature('barcodePrint.customSize')) return;
   const key = document.getElementById('labelSizeSelect')?.value;
   const z = getSavedLabelSizes().find(x=>x.key===key);
   if(!z) return;
@@ -4950,6 +5040,7 @@ function renderBarcodeLabelsAndPrint(items, size, opts, layout){
 // A4 diagnostic sheet: six different barcodes at a big, clear size. Print it on ANY normal printer (paper) and scan each one.
 // The pattern of which ones beep tells exactly where the problem is (scanner setting / our code type / the label printer).
 function printScannerTestSheet(){
+  if(!needFeature('barcodePrint.test')) return;
   if(typeof JsBarcode === 'undefined'){ showAlertDialog('বারকোড লাইব্রেরি লোড হয়নি। ইন্টারনেট চেক করে পেজ রিফ্রেশ করুন।', {icon:'⚠️'}); return; }
   const mk = base => base + _eanCheck(base);
   const mk8 = base => base + _ean8Check(base);
@@ -4989,6 +5080,7 @@ function printScannerTestSheet(){
 }
 // A one-label scan check: prints a fixed barcode so you can test the printer + scanner without choosing a product
 function printScanTestLabel(){
+  if(!needFeature('barcodePrint.test')) return;
   const size = resolveLabelSize();
   if(!size) return;
   const opts = readLabelOptions();
@@ -5508,6 +5600,7 @@ function openStockAdjustment(){
 
 // ৩. Data Backup (JSON) — full state export/import
 function exportJSONBackup(){
+  if(!needFeature('settings.backup')) return;
   const dataStr = JSON.stringify(state, null, 2);
   const blob = new Blob([dataStr], {type: 'application/json'});
   const url = URL.createObjectURL(blob);
@@ -5518,6 +5611,7 @@ function exportJSONBackup(){
   URL.revokeObjectURL(url);
 }
 function importJSONBackup(event){
+  if(!needFeature('settings.backup')) return;
   const file = event.target.files[0];
   if(!file) return;
   const reader = new FileReader();
@@ -5568,6 +5662,7 @@ function showToast(message, type = 'success') {
 
 // ৩. Single Item Discount
 function addDiscountToCart(index) {
+  if(!needFeature('discount.item')) return;
   const line = cart[index];
   if(!line) return;
   const lineAmount = r2(line.price * line.qty);
@@ -5602,10 +5697,13 @@ function sendWhatsAppReceipt() {
   if(!_lastSaleData) return showToast('No receipt data found!', 'error');
   const d = _lastSaleData;
   let text = `🧾 *${d.storeName}*\nInvoice: ${d.invoice}\nDate: ${d.date} ${d.time}\nCustomer: ${d.customer}\n--------------------------------\n`;
-  d.items.forEach(i => {
-    text += `${i.name} x ${i.qty} = ${fmt(r2(i.price*i.qty - (i.disc||0)))}${(i.disc||0) > 0 ? ' (after discount)' : ''}\n`;
+  const _wm = receiptDiscountMode();
+  d.items.forEach((i, n) => {
+    const gross = r2(i.price*i.qty);
+    text += `${n+1}. ${i.name} — ${i.qty} × ${fmt(i.price)} = ${fmt(gross)}\n`;
+    if((i.disc||0) > 0) text += `    Discount ${discountLabel(i.disc, gross, +i.discPct, _wm)}\n`;
   });
-  text += `--------------------------------\nSubtotal: ${fmt(d.subtotal)}\nDiscount: -${fmt(d.discount)}\nVAT: +${fmt(d.vat)}\n*TOTAL: ${fmt(d.total)}*\nPaid: ${fmt(d.paid)}\nDue: ${fmt(d.due)}\n\nThank you for shopping!`;
+  text += `--------------------------------\nSubtotal: ${fmt(d.subtotal)}\nDiscount: ${d.discount > 0 ? discountLabel(d.discount, d.subtotal, 0, _wm) : fmt(0)}\nVAT: +${fmt(d.vat)}\n*TOTAL: ${fmt(d.total)}*\nPaid: ${fmt(d.paid)}\nDue: ${fmt(d.due)}\n\nThank you for shopping!`;
 
   const url = `https://wa.me/?text=${encodeURIComponent(text)}`;
   window.open(url, '_blank');
@@ -5850,6 +5948,7 @@ function ensureExpenseCategories(){
     if(!state.expenseCategories.length) state.expenseCategories.push('General');
 }
 function openExpenseModal() {
+  if(!needFeature('expense.add')) return;
     ensureExpenseCategories();
     document.getElementById('expenseEditId').value = ''; // Add mode — কোনো এডিট নয়
     const title = document.getElementById('expenseModalTitle');
@@ -5880,10 +5979,11 @@ function addNewExpenseCategory() {
 }
 // পুরনো কল-সাইট (যেমন Cash Flow পেজের "+ Add Expense" বাটন) এখনো openAddExpense() ব্যবহার করে,
 // তাই সেগুলো ভাঙা এড়াতে এটাকে নতুন মডালের দিকে alias করে দেওয়া হলো
-function openAddExpense(){ openExpenseModal(); }
+function openAddExpense(){ if(!needFeature('cash.expense')) return; openExpenseModal(); }
 
 // ===== Edit ফাংশন (পুরনো ডেটা মডালে বসানো) =====
 function openEditExpense(realIndex) {
+  if(!needFeature('expense.edit')) return;
     const item = state.cash[realIndex];
     if (!item) return;
     ensureExpenseCategories();
@@ -5909,6 +6009,7 @@ function openEditExpense(realIndex) {
 // ===== Delete ফাংশন =====
 let _expenseEditItem = null;   // the cash entry being edited (found again by reference, never by a stale array position)
 async function deleteExpense(realIndex) {
+  if(!needFeature('expense.delete')) return;
     const item = state.cash[realIndex];
     if (!item) return;
 
@@ -6787,6 +6888,7 @@ function _exportGuard(){
   return true;
 }
 function exportProductsExcel(){
+  if(!needFeature('importExport.export')) return;
   if(!featureOn('importExport')) return;
   if(!_exportGuard()) return;
   try{
@@ -6808,6 +6910,7 @@ function exportProductsExcel(){
   }
 }
 function exportProductsCSV(){
+  if(!needFeature('importExport.export')) return;
   if(!featureOn('importExport')) return;
   if(!_exportGuard()) return;
   try{
@@ -7337,6 +7440,7 @@ function canVoidSales(){
   return currentRole === 'Admin' || (currentRole === 'Manager' && state.settings.voidBy === 'manager');
 }
 function voidSale(invoice){
+  if(!needFeature('history.void')) return;
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
   if(!canVoidSales()){ showAlertDialog('Only the shop owner (or a manager, if the owner allowed it in Settings) can void a sale.', {icon:'🚫'}); return; }
   const sale = (state.sales||[]).find(x=>x.invoice === invoice);
@@ -7386,6 +7490,7 @@ async function finishVoidSale(invoice, reason){
   showToast('✅ Sale ' + invoice + ' voided');
 }
 function openVoidedList(){
+  if(!needFeature('history.voidedList')) return;
   const body = document.getElementById('voidedTableBody'); if(!body) return;
   const list = (state.voidedSales||[]).slice().reverse();
   body.innerHTML = list.length ? list.map(v=>`<tr>
@@ -7401,6 +7506,7 @@ function openVoidedList(){
 }
 function closeVoidedList(){ const m = document.getElementById('voidedModal'); if(m) m.classList.remove('show'); }
 async function deleteAllSalesHistory(){
+  if(!needFeature('history.deleteAll')) return;
   if(isImpersonating){ showAlertDialog('Not available in shop-view mode.', {icon:'🚫'}); return; }
   if(currentRole !== 'Admin'){ showAlertDialog('Only the shop owner can delete the history.', {icon:'🚫'}); return; }
   if(!(state.sales||[]).length){ showAlertDialog('There is no sales history to delete.', {icon:'ℹ️'}); return; }
@@ -7458,6 +7564,102 @@ const FEATURES = [
   {key:'staff', icon:'🧑‍💼',        group:'Tools',   label:'Staff Accounts & Permissions', desc:'Adding staff users with their own logins'},
   {key:'autoPrint', icon:'🖨️', group:'Tools',   label:'Auto-print receipt',           desc:'Pay prints the receipt at once, with no receipt page. OFF unless you switch it on for the shop', defaultOff:true}
 ];
+/* ===== OPTIONS INSIDE EACH MODULE =====
+   Every menu screen (and the always-on screens) has smaller options inside it: buttons, panels, cards. The Super Admin can switch
+   each of them on or off per shop / per plan, exactly like a module. They are stored in the same `features` map with the key
+   "module.option" (for example "customers.delete"). A shop with no setting keeps everything ON. An option is hidden with CSS
+   (also the rows drawn later) AND blocked in code (needFeature), so it cannot be used from the keyboard either.
+   `hide` = CSS selectors that are hidden when the option is off; :has() hides the whole card/panel/field around an element. */
+const CORE_AREAS = [
+  {key:'dashboard', icon:'🏠', label:'Dashboard'},
+  {key:'pos',       icon:'🛒', label:'New Sale / POS'},
+  {key:'products',  icon:'📦', label:'Products & Stock'},
+  {key:'settings',  icon:'⚙️', label:'Settings'}
+];
+const FEATURE_SUBS = {
+  dashboard: [
+    {s:'quick',        icon:'⚡', label:'Quick buttons',              desc:'New Sale / Add Product / Collect Due buttons',      hide:['#dashboard button[onclick="show(\'pos\')"]','#dashboard button[onclick="show(\'products\')"]','#dashboard button[onclick="show(\'ledger\')"]']},
+    {s:'sales',        icon:'💹', label:'Sales card & chart',          desc:"Today's sales card and the Sales Overview chart",    hide:['.card:has(#statTodaySales)','.panel:has(#salesOverviewChart)']},
+    {s:'lowStock',     icon:'⚠️', label:'Low Stock panel',            desc:'The low-stock list on the dashboard',                hide:['.panel:has(#lowStockRows)']},
+    {s:'recent',       icon:'🧾', label:'Recent Sales panel',          desc:'The last few sales',                                  hide:['.panel:has(#recentSalesRows)']},
+    {s:'topProducts',  icon:'🏆', label:'Top Selling Products',        desc:'Ranking of best-selling products',                    hide:['.panel:has(#topProductsRows)']},
+    {s:'topCustomers', icon:'👑', label:'Top Customers',               desc:'Ranking of best customers',                           hide:['.panel:has(#topCustomersRows)']}
+  ],
+  pos: [
+    {s:'quickPay',     icon:'💳', label:'Quick pay buttons',           desc:'"Full Cash / Full Due" shortcut buttons',             hide:['#quickPayGrid']},
+    {s:'lastReceipt',  icon:'🧾', label:'Last receipt button',         desc:'Re-open the last receipt',                            hide:['button[onclick="showLastReceipt()"]']}
+  ],
+  products: [
+    {s:'add',          icon:'➕', label:'Add product',                 desc:'Add Product buttons',                                 hide:['button[onclick="openAddProduct()"]']},
+    {s:'edit',         icon:'✏️', label:'Edit product',               desc:'Edit button / clicking a product card',               hide:['button[onclick*="openEditProduct("]']},
+    {s:'delete',       icon:'🗑️', label:'Delete product',             desc:'Delete button',                                       hide:['button[onclick*="deleteProduct("]']},
+    {s:'views',        icon:'🔳', label:'View switcher',               desc:'List / Small / Medium / Large view buttons',          hide:['button[onclick^="setProductView("]']},
+    {s:'stockFilter',  icon:'🔎', label:'Stock filter',                desc:'Low stock / out of stock filter',                     hide:['#stockFilter','#stockLimitWrap','#stockFilterCount']}
+  ],
+  settings: [
+    {s:'backup',       icon:'💾', label:'Backup & restore',            desc:'Backup JSON and Restore buttons',                     hide:['button[onclick="exportJSONBackup()"]','button[onclick*="backupImportInput"]','button[onclick*="imageBackupInput"]']},
+    {s:'reset',        icon:'🧨', label:'Reset all data',              desc:'The "Reset All Data" button',                         hide:['button[onclick="resetDemoData()"]']},
+    {s:'paymentMethods', icon:'💳', label:'Payment methods',           desc:'Add / remove payment methods',                        hide:['.panel:has(#paymentMethodsList)']}
+  ],
+  customers: [
+    {s:'add',          icon:'➕', label:'Add customer',                desc:'New Customer button and the "+ Add" in the sale screen', hide:['button[onclick="openAddCustomer()"]','button[onclick="openAddCustomerFromPOS()"]']},
+    {s:'edit',         icon:'✏️', label:'Edit customer',              desc:'Edit button',                                         hide:['button[onclick*="openEditCustomer("]']},
+    {s:'delete',       icon:'🗑️', label:'Delete customer',            desc:'Delete button',                                       hide:['button[onclick*="deleteCustomer("]']},
+    {s:'detail',       icon:'🔍', label:'Customer details page',       desc:'Clicking a customer to see all his purchases',        hide:[]},
+    {s:'points',       icon:'⭐', label:'Loyalty points',              desc:'Points column, earning and using points in sales',    hide:['.col-points','#posPointsBox']}
+  ],
+  ledger: [
+    {s:'receive',      icon:'💰', label:'Receive payment',             desc:'Receive Payment / Collect Due buttons',               hide:['button[onclick*="openReceivePayment("]']},
+    {s:'dashboard',    icon:'📌', label:'Due cards on the dashboard',  desc:"Today's Due card and the Due Customers panel",        hide:['.card:has(#statTodayDue)','.panel:has(#dueCustomersRows)']}
+  ],
+  cash: [
+    {s:'opening',      icon:'🏦', label:'Set opening cash',            desc:'Set opening cash button',                             hide:['button[onclick="openSetOpeningCash()"]']},
+    {s:'expense',      icon:'➕', label:'Add expense (here)',          desc:'Add Expense button on this screen',                   hide:['button[onclick="openAddExpense()"]']},
+    {s:'dashboard',    icon:'📌', label:'Cash balance card',           desc:'Cash balance on the dashboard',                       hide:['.card:has(#statCashBalance)']}
+  ],
+  expense: [
+    {s:'add',          icon:'➕', label:'Add expense',                 desc:'Add Expense button',                                  hide:['button[onclick="openExpenseModal()"]']},
+    {s:'edit',         icon:'✏️', label:'Edit expense',               desc:'Edit button',                                         hide:['button[onclick*="openEditExpense("]']},
+    {s:'delete',       icon:'🗑️', label:'Delete expense',             desc:'Delete button',                                       hide:['button[onclick*="deleteExpense("]']},
+    {s:'dashboard',    icon:'📌', label:"Today's expense card",        desc:'Expense card on the dashboard',                       hide:['.card:has(#statTodayExpense)']}
+  ],
+  purchases: [
+    {s:'new',          icon:'🛒', label:'New purchase',                desc:'New Purchase button',                                 hide:['button[onclick="openNewPurchase()"]']},
+    {s:'return',       icon:'↩️', label:'Purchase return',            desc:'Return button on each purchase',                      hide:['button[onclick*="processPurchaseReturn("]']},
+    {s:'supplier',     icon:'🚚', label:'Suppliers list',              desc:'Suppliers panel: add, edit, delete',                  hide:['.panel:has(#suppliersTableBody)']},
+    {s:'credit',       icon:'🧾', label:'Buy on credit / pay supplier', desc:'"Paid now" box and the Pay button for supplier dues', hide:['.field:has(#pu_paid)','button[onclick*="openPaySupplier("]','#suppliersTotalDue']}
+  ],
+  history: [
+    {s:'void',         icon:'↩️', label:'Void a sale',                desc:'Void button on each sale',                            hide:['button[onclick*="voidSale("]']},
+    {s:'voidedList',   icon:'🚫', label:'Voided sales list',           desc:'The list of cancelled sales',                         hide:['#historyVoidedBtn']},
+    {s:'deleteAll',    icon:'🗑️', label:'Delete all history',         desc:'The Delete All History button',                       hide:['#historyDeleteAllBtn']},
+    {s:'detail',       icon:'🔍', label:'Invoice details',             desc:'Clicking an invoice to see its calculation',          hide:[]}
+  ],
+  reports: [
+    {s:'export',       icon:'📤', label:'Export to Excel/CSV',         desc:'Export button',                                       hide:['button[onclick="exportSalesCSV()"]']},
+    {s:'profit',       icon:'📈', label:'Profit & cost figures',       desc:'Cost, profit and net-profit cards and the profit-by-product table', hide:['.card:has(#statCostSold)','.card:has(#statEstProfit)','.card:has(#statNetProfit)','.panel:has(#profitByProductRows)']},
+    {s:'bestSellers',  icon:'🏆', label:'Best sellers',                desc:'Best-selling products panel',                         hide:['.panel:has(#bestSellersRows)']}
+  ],
+  barcodePrint: [
+    {s:'test',         icon:'🧪', label:'Scan test buttons',           desc:'Scan Test and A4 Test Sheet',                         hide:['button[onclick="printScanTestLabel()"]','button[onclick="printScannerTestSheet()"]']},
+    {s:'customSize',   icon:'📐', label:'Saved label sizes',           desc:'Save / delete your own label size',                   hide:['button[onclick="saveCustomLabelSize()"]','button[onclick="deleteSavedLabelSize()"]']}
+  ],
+  discount: [
+    {s:'item',         icon:'🏷️', label:'Item discount',              desc:'The Discount button on each cart line',               hide:['.disc-chip']},
+    {s:'bill',         icon:'🧾', label:'Bill discount',               desc:'Discount box for the whole bill',                     hide:['.field:has(#discountValue)','.totalrow:has(#discountShow)']},
+    {s:'offers',       icon:'🎁', label:'Offers & automatic discounts', desc:'Shop-wide offers and per-product automatic discount', hide:['.panel:has(#offersList)','.field:has(#pf_autoDiscType)','button[onclick="openAddOffer()"]']}
+  ],
+  importExport: [
+    {s:'import',       icon:'📥', label:'Import',                      desc:'Excel / CSV import button',                           hide:['button[onclick*="excelImportInput"]']},
+    {s:'export',       icon:'📤', label:'Export',                      desc:'Export Excel and Export CSV buttons',                 hide:['button[onclick="exportProductsExcel()"]','button[onclick="exportProductsCSV()"]']},
+    {s:'template',     icon:'📄', label:'Template download',           desc:'Template button',                                     hide:['button[onclick="downloadProductTemplate()"]']}
+  ]
+};
+// flat list of every option: {key:"customers.add", parent:"customers", icon, label, desc, hide}
+const SUB_ALL = [];
+Object.keys(FEATURE_SUBS).forEach(parent => FEATURE_SUBS[parent].forEach(d => SUB_ALL.push(Object.assign({}, d, {key: parent + '.' + d.s, parent}))));
+const CORE_KEYS = CORE_AREAS.map(x => x.key);
+function subDef(key){ return SUB_ALL.find(x => x.key === key); }
 const FEATURE_PRESETS = {
   basic:    {label:'Basic',    on:['expense','reports','history','barcodePrint']},
   standard: {label:'Standard', on:['expense','reports','history','barcodePrint','customers','ledger','cash','purchases','returns','discount','hold','stockAdjust','catalog','importExport']},
@@ -7485,24 +7687,49 @@ const FEATURE_TARGETS = {
 let shopFeatures = null;   // null = everything on
 function featureDef(key){ return FEATURES.find(x => x.key === key); }
 // normal modules are ON unless switched off; "defaultOff" modules (auto-print) are OFF unless the Super Admin switched them on
-function featureValue(f, key){
-  const d = featureDef(key);
+// the switch as stored (an option is shown in the checklist as stored, even when its module is off)
+function featureRaw(f, key){
+  const d = key.indexOf('.') === -1 ? featureDef(key) : subDef(key);
   if(d && d.defaultOff) return !!(f && f[key] === true);
   return !f || f[key] !== false;
 }
+// the switch as it really works: an option is on only if its module is on too (the 4 core screens are always on)
+function featureValue(f, key){
+  const dot = key.indexOf('.');
+  if(dot === -1) return CORE_KEYS.indexOf(key) !== -1 ? true : featureRaw(f, key);
+  return featureValue(f, key.slice(0, dot)) && featureRaw(f, key);
+}
 function featureOn(key){ return featureValue(shopFeatures, key); }
+// Block an action whose option is switched off (the buttons are also hidden). silent = just do nothing, no message.
+function needFeature(key, silent){
+  if(featureOn(key)) return true;
+  if(!silent) showAlertDialog('এই সুবিধাটি আপনার দোকানের জন্য বন্ধ করা আছে। প্রয়োজন হলে সফটওয়্যার প্রদানকারীর সাথে যোগাযোগ করুন।\n\n(This option is switched off for your shop.)', {icon:'🔒', title:'Not available'});
+  return false;
+}
 function enabledFeatureCount(f){ return FEATURES.filter(x => featureValue(f, x.key)).length; }
+// options switched off inside modules that are still on
+function offOptionCount(f){ return SUB_ALL.filter(x => featureValue(f, x.parent) && !featureRaw(f, x.key)).length; }
+function optionsOffText(f){ const n = offOptionCount(f); return n ? ' · ' + n + ' option' + (n > 1 ? 's' : '') + ' off' : ''; }
 function featureCountBadge(s){
   if(!s.features) return '';
-  const isDefault = FEATURES.every(x => featureValue(s.features, x.key) === featureValue(null, x.key));
+  const isDefault = FEATURES.every(x => featureValue(s.features, x.key) === featureValue(null, x.key))
+    && SUB_ALL.every(x => featureRaw(s.features, x.key) === featureRaw(null, x.key));
   if(isDefault) return '';
-  return ` <span class="pill" title="Modules switched on">${enabledFeatureCount(s.features)}/${FEATURES.length} modules</span>`;
+  return ` <span class="pill" title="Modules switched on">${enabledFeatureCount(s.features)}/${FEATURES.length} modules${optionsOffText(s.features)}</span>`;
+}
+function buildFeatureCss(){
+  const rules = FEATURES.map(f => `body[data-off~="${f.key}"] [data-feat="${f.key}"]{display:none !important}`);
+  SUB_ALL.forEach(sd => {
+    if(sd.hide && sd.hide.length) rules.push(sd.hide.map(sel => `body[data-off~="${sd.key}"] ${sel}`).join(',') + '{display:none !important}');
+  });
+  rules.push('body[data-off~="customers.detail"] .cust-row{cursor:default !important}body[data-off~="customers.detail"] .cust-row:hover td{background:inherit !important}');
+  return rules.join('\n');
 }
 function ensureFeatureStyle(){
   if(document.getElementById('featureStyle')) return;
   const st = document.createElement('style');
   st.id = 'featureStyle';
-  st.textContent = FEATURES.map(f => `body[data-off~="${f.key}"] [data-feat="${f.key}"]{display:none !important}`).join('\n');
+  st.textContent = buildFeatureCss();
   document.head.appendChild(st);
 }
 function stampFeatureTargets(){
@@ -7517,7 +7744,7 @@ function stampFeatureTargets(){
 }
 function applyFeatures(f, rerender){
   shopFeatures = (f && typeof f === 'object') ? f : null;
-  const off = FEATURES.filter(x => !featureOn(x.key)).map(x => x.key).join(' ');
+  const off = FEATURES.map(x => x.key).concat(SUB_ALL.map(x => x.key)).filter(k => !featureOn(k)).join(' ');
   if(off) document.body.setAttribute('data-off', off); else document.body.removeAttribute('data-off');
   if(rerender === false) return;
   try{ applyPermissions(); if(state) renderAll(); }catch(e){ console.warn('applyFeatures re-render failed', e); }
@@ -7547,8 +7774,8 @@ function agoText(ms){
   const days = Math.floor(hrs / 24);
   return days + ' day' + (days > 1 ? 's' : '') + ' ago';
 }
-function presetObj(name){ const on = FEATURE_PRESETS[name].on, o = {}; FEATURES.forEach(f => { o[f.key] = on.includes(f.key); }); return o; }
-function allFeaturesObj(v){ const o = {}; FEATURES.forEach(f => { o[f.key] = !!v; }); return o; }
+function presetObj(name){ const on = FEATURE_PRESETS[name].on, o = {}; FEATURES.forEach(f => { o[f.key] = on.includes(f.key); }); SUB_ALL.forEach(x => { o[x.key] = !x.defaultOff; }); return o; }
+function allFeaturesObj(v){ const o = {}; FEATURES.forEach(f => { o[f.key] = !!v; }); SUB_ALL.forEach(x => { o[x.key] = !!v; }); return o; }
 function defaultPlans(){
   return [
     {id:'free',     name:'Free',     price:0, period:'Monthly', features:presetObj('basic'),    limits:{products:200, staff:1}},
@@ -7715,7 +7942,7 @@ function smRender(){
     dl === null ? '<span class="sm-chip">♾ No expiry</span>' : (dl < 0 ? `<span class="sm-chip bad">⛔ Expired ${-dl}d ago</span>` : `<span class="sm-chip${dl <= 7 ? ' warn' : ''}">📅 ${dl}d left</span>`),
     `<span class="sm-chip${blocked ? ' bad' : ''}">${blocked ? '🔒 Blocked' : '✅ Active'}</span>`,
     `<span class="sm-chip${pct >= 90 ? ' bad' : (pct >= 70 ? ' warn' : '')}">💾 ${pct}% data</span>`,
-    `<span class="sm-chip">🧩 ${enabledFeatureCount(s.features)}/${FEATURES.length} modules</span>`
+    `<span class="sm-chip">🧩 ${enabledFeatureCount(s.features)}/${FEATURES.length} modules${optionsOffText(s.features)}</span>`
   ];
   document.getElementById('smChips').innerHTML = chips.join('');
   document.getElementById('smTabs').innerHTML = SM_TABS.map(([k, l, ic]) => `<button class="sm-tab${_smTab === k ? ' active' : ''}" onclick="smSetTab('${k}')">${ic} ${l}</button>`).join('');
@@ -7830,6 +8057,31 @@ function optCards(name, options, current){
   return `<div class="opt-cards">${options.map(o => `<label class="opt-card"><input type="radio" name="${name}" value="${o.v}"${o.v === current ? ' checked' : ''}><span class="opt-title">${o.icon ? o.icon + ' ' : ''}<b>${o.t}</b></span><small>${o.d}</small></label>`).join('')}</div>`;
 }
 function checkedVal(name, fallback){ const el = document.querySelector(`input[name="${name}"]:checked`); return el ? el.value : fallback; }
+function subSwitchesHTML(parentKey, cur, prefix, dim){
+  const subs = SUB_ALL.filter(x => x.parent === parentKey);
+  if(!subs.length) return '';
+  return `<div class="mod-subs" style="display:none;grid-column:1/-1;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:8px;padding:10px;margin:-2px 0 6px;border-radius:14px;background:#f6f3ea;${dim ? 'opacity:.45' : ''}">`
+    + subs.map(sd => `<label class="mod-tile mod-sub" title="${escapeHtml(sd.desc)}"><span class="mod-ico">${sd.icon || '•'}</span><span class="mod-text"><b>${escapeHtml(sd.label)}</b><small>${escapeHtml(sd.desc)}</small></span><span class="sw"><input type="checkbox" data-${prefix}="${sd.key}" ${featureRaw(cur, sd.key) ? 'checked' : ''}><span class="sw-track"></span></span></label>`).join('')
+    + '</div>';
+}
+function moreBtnHTML(parentKey){
+  const n = SUB_ALL.filter(x => x.parent === parentKey).length;
+  return n ? `<button type="button" class="mod-more" onclick="toggleModSubs(this,event)" title="Show the options inside">▾ ${n} options</button>` : '';
+}
+function toggleModSubs(btn, ev){
+  if(ev){ ev.preventDefault(); ev.stopPropagation(); }
+  const tile = btn.closest('.mod-tile'), box = tile && tile.nextElementSibling;
+  if(!box || !box.classList.contains('mod-subs')) return;
+  const open = box.style.display === 'none';
+  box.style.display = open ? 'grid' : 'none';
+  btn.classList.toggle('open', open);
+  btn.textContent = (open ? '▴ ' : '▾ ') + btn.textContent.replace(/^[▴▾]\s*/, '');
+}
+// when a module is switched off, its options are shown faded (they do nothing while the module is off)
+function dimSubs(inp){
+  const tile = inp.closest('.mod-tile'), box = tile && tile.nextElementSibling;
+  if(box && box.classList.contains('mod-subs')) box.style.opacity = inp.checked ? '1' : '.45';
+}
 function featureChecklistHTML(cur, prefix){
   let html = '', group = '';
   FEATURES.forEach(ft => {
@@ -7838,7 +8090,15 @@ function featureChecklistHTML(cur, prefix){
       group = ft.group;
       html += `<div class="mod-group">${group === 'Screens' ? 'Menu screens' : 'Tools inside the screens'}</div><div class="mod-grid">`;
     }
-    html += `<label class="mod-tile" title="${escapeHtml(ft.desc)}"><span class="mod-ico">${ft.icon || '•'}</span><span class="mod-text"><b>${escapeHtml(ft.label)}</b><small>${escapeHtml(ft.desc)}</small></span><span class="sw"><input type="checkbox" data-${prefix}="${ft.key}" ${featureValue(cur, ft.key) ? 'checked' : ''}><span class="sw-track"></span></span></label>`;
+    const on = featureRaw(cur, ft.key);
+    html += `<label class="mod-tile" title="${escapeHtml(ft.desc)}"><span class="mod-ico">${ft.icon || '•'}</span><span class="mod-text"><b>${escapeHtml(ft.label)}</b><small>${escapeHtml(ft.desc)}</small></span>${moreBtnHTML(ft.key)}<span class="sw"><input type="checkbox" data-${prefix}="${ft.key}" ${on ? 'checked' : ''} onchange="dimSubs(this)"><span class="sw-track"></span></span></label>`
+      + subSwitchesHTML(ft.key, cur, prefix, !on);
+  });
+  html += '</div>';
+  html += `<div class="mod-group">Inside the always-on screens</div><div class="mod-grid">`;
+  CORE_AREAS.forEach(ca => {
+    html += `<div class="mod-tile mod-core" title="This screen is always available"><span class="mod-ico">${ca.icon}</span><span class="mod-text"><b>${escapeHtml(ca.label)}</b><small>Always on — choose what appears inside it</small></span>${moreBtnHTML(ca.key)}</div>`
+      + subSwitchesHTML(ca.key, cur, prefix, false);
   });
   return html + '</div>';
 }
@@ -7868,7 +8128,7 @@ function smPreset(name){
   else if(name === 'none') obj = allFeaturesObj(false);
   else if(name === 'plan'){ const p = planByName(s.planType); if(!p) return; obj = p.features || presetObj('full'); const l = p.limits || {}; document.getElementById('smLimProducts').value = +l.products || 0; document.getElementById('smLimStaff').value = +l.staff || 0; }
   else obj = presetObj(name);
-  document.querySelectorAll('#smFeatBox input[data-sfk]').forEach(i => { i.checked = featureValue(obj, i.dataset.sfk); });
+  document.querySelectorAll('#smFeatBox input[data-sfk]').forEach(i => { i.checked = featureRaw(obj, i.dataset.sfk); dimSubs(i); });
 }
 async function smSaveModules(){
   if(currentUid !== SUPER_ADMIN_UID) return;
@@ -7879,7 +8139,7 @@ async function smSaveModules(){
   try{
     await window.Firebase.setShopAdminFields(s.id, {features, limits});
     s.features = features; s.limits = limits;
-    const off = FEATURES.filter(x => !features[x.key]).map(x => x.label);
+    const off = FEATURES.filter(x => !features[x.key]).map(x => x.label).concat(SUB_ALL.filter(x => features[x.parent] !== false && features[x.key] === false).map(x => x.parent + ' › ' + x.label));
     await window.Firebase.logAdminAction('Modules Updated', s.id, shopDisplayName(s), (off.length ? 'Off: ' + off.join(', ') : 'All modules on') + ` · limits ${limits.products || '∞'}/${limits.staff || '∞'}`);
     showToast('✅ Modules & limits saved', 'success');
     smAfterChange();
@@ -7998,7 +8258,7 @@ function renderPlansManager(){
       <div class="plan-top"><b class="plan-name">${escapeHtml(p.name)}</b><span class="pill">${escapeHtml(p.period || 'Monthly')}</span></div>
       <div class="plan-price">${p.price ? fmt(p.price) : '<span class="sub">Free / no price</span>'}</div>
       <div class="plan-bar"><span style="width:${pct}%"></span></div>
-      <div class="sub">${on} of ${FEATURES.length} modules</div>
+      <div class="sub">${on} of ${FEATURES.length} modules${optionsOffText(p.features)}</div>
       <div class="chips"><span class="sm-chip">📦 ${+l.products || '∞'} products</span><span class="sm-chip">🧑‍💼 ${+l.staff || '∞'} staff</span></div>
       <div class="plan-actions"><button class="chip" onclick="editPlan(${i})">Edit</button><button class="chip ghost" onclick="deletePlan(${i})">Delete</button></div>
     </div>`;
@@ -8023,7 +8283,7 @@ function planEditorHTML(p){
     <div id="peFeatBox">${featureChecklistHTML(p.features, 'pef')}</div></div>
   <div class="sm-actions"><button class="btn soft" onclick="planEditorCancel()">Back</button><button class="btn primary" onclick="planEditorApply()">Done</button></div>`;
 }
-function planPreset(n){ const o = presetObj(n); document.querySelectorAll('#peFeatBox input[data-pef]').forEach(i => { i.checked = featureValue(o, i.dataset.pef); }); }
+function planPreset(n){ const o = presetObj(n); document.querySelectorAll('#peFeatBox input[data-pef]').forEach(i => { i.checked = featureRaw(o, i.dataset.pef); dimSubs(i); }); }
 function editPlan(i){ _planEditIdx = i; renderPlansManager(); }
 function planEditorCancel(){ _planEditIdx = null; renderPlansManager(); }
 function planEditorApply(){
@@ -8240,6 +8500,7 @@ async function purgeDeletedShop(id){
 
 /* ================= Invoice details: every number of a sale, step by step ================= */
 function openSaleDetail(invoice){
+  if(!needFeature('history.detail', true)) return;
   const sale = (state.sales || []).find(x => x.invoice === invoice);
   if(!sale) return;
   const cost = saleCostOf(sale);

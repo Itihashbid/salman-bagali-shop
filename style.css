@@ -1035,3 +1035,10 @@ body.banner-on main{ margin-top:var(--banner-h,0px); }
 .cd-inv th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:3px 6px;border-bottom:1px solid var(--line)}
 .cd-inv td{padding:4px 6px;border-bottom:1px dashed #eee}
 .cd-ret{color:#b4562f;font-size:12px;margin-top:4px}
+
+/* ================= OPTIONS INSIDE MODULES (admin checklist) (added) ================= */
+.mod-more{flex:none;border:1px solid var(--line);background:#fff;border-radius:20px;padding:4px 10px;font-size:11.5px;font-weight:700;color:var(--green);cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
+.mod-more:hover{background:#f1f7f4;border-color:var(--green)}
+.mod-more.open{background:var(--green);color:#fff;border-color:var(--green)}
+.mod-sub{background:#fff}
+.mod-core{cursor:default}
